@@ -5,21 +5,22 @@
 
 ## Current Focus
 
-C1 complete and verified. Next: **C2** — LangGraph agent pipeline.
+C2 complete and verified (offline). Next: **C3** — deterministic risk gate + kill switch.
 
 ## Next Command
 
 ```
-/slice C2
+/slice C3
 ```
 
 ## Done
 
 - [x] OpenCode workspace: `opencode.jsonc`, 5 subagents, 5 skills, 3 slash commands.
-- [x] Shared memory: `AGENTS.md`, `STATE.md`, `docs/CONTRACTS.md`.
+- [x] Shared memory: `AGENTS.md`, `STATE.md`, `docs/CONTRACTS.md`, `docs/TOUR.md` (demo function map).
 - [x] Repo scaffold: `backend/`, `frontend/`, `evals/`, `docker-compose.yml`, `Makefile`, `.env.example`, CI.
 - [x] Git initialized, initial commit + granular-commit policy.
 - [x] **C1 market data** — verified: 30d backfill BTC/ETH/SOL 720 candles + 720 funding each, rerun identical counts, 0 duplicate keys, max gap 1h; `pytest -q` 15 passed; `ruff check .` clean; live as-of-yesterday-12:00UTC query over candles/funding/news leaked 0 rows; WS smoke 9 subscriptions 0 errors; news 30 ingested, rerun 0 new.
+- [x] **C2 agent pipeline** — verified offline: `pytest -q` **33 passed** (18 new), ruff clean; fake-provider BTC/ETH/SOL runs all `completed` with intent or no-trade, 14 `agent_outputs` per run with per-stage model/tokens/cost; chop score v1 persisted with components (BTC 100.0 = clamped: funding_z 1.18, 24h range 21.3%, 13 flips/7d); backdated run `--as-of 2026-12-04T12:00Z` correctly stamps runs + chop_scores; budget + repair/retry paths tested. **LIVE free+paid runs pending keys/Ollama — not claimed.**
 
 ## Requirements checklist
 
@@ -34,16 +35,16 @@ C1 complete and verified. Next: **C2** — LangGraph agent pipeline.
 - [x] Test: run backfill twice -> identical counts; as-of yesterday reads nothing newer — `test(data)` c063333, re-verified live
 
 ### C2 — Agents that think in perps
-- [ ] LangGraph: 3 parallel analysts with `as_of` tools
-- [ ] Bull/bear debate + judge (no default-to-no-view)
-- [ ] Deterministic funding/OI chop score stored per run
-- [ ] Trader emits typed `OrderIntent`; no-trade supported
-- [ ] 3-stance risk debate
-- [ ] PM with scored past-decision memory (fees + funding)
-- [ ] Config-driven free + paid providers, per-role overrides
-- [ ] Free-model full run; schema repair/retry; weak tool calling handled
-- [ ] Per-run token/cost budget + spend recorded
-- [ ] Test: BTC run on free and paid ends in intent or explicit no-trade
+- [x] LangGraph: 3 parallel analysts with `as_of` tools — `33b80b3`; 14 outputs/run (3 analysts ‖, 4 debate turns, judge, trader+intent, 3 risk stances ‖, PM)
+- [x] Bull/bear debate + judge (no default-to-no-view) — judge must pick a side or emit explicit no-view with reasons
+- [x] Deterministic funding/OI chop score stored per run — `ddb38d8`; pure Python, `formula_version v1`, components jsonb, intra-hour funding dedupe
+- [x] Trader emits typed `OrderIntent`; no-trade supported — `app/contracts.py` matches CONTRACTS field-for-field
+- [x] 3-stance risk debate — aggressive/neutral/conservative persisted per run
+- [x] PM with scored past-decision memory (fees + funding) — `940b3a9` + `pm_memory` view
+- [x] Config-driven free + paid providers, per-role overrides — `config/models.yaml`, env-indirect keys only
+- [~] Free-model full run; schema repair/retry; weak tool calling handled — mechanism proven offline (FakeProvider weak-JSON mode + `httpx.MockTransport`, 33 tests); **live free+paid runs pending FREE_LLM/PAID_LLM keys or Ollama**
+- [x] Per-run token/cost budget + spend recorded — clean `budget_exceeded` path tested; `runs.tokens_in/out`, `cost_usd` populated
+- [~] Test: BTC run on free and paid ends in intent or explicit no-trade — fake-provider runs pass; live-tier runs pending keys
 
 ### C3 — Risk gate and kill switch
 - [ ] Deterministic gate, zero LLM
@@ -111,6 +112,10 @@ C1 complete and verified. Next: **C2** — LangGraph agent pipeline.
 2. Live forming candles are last-write-wins; a feed stop mid-hour leaves a partial candle until the next backfill rerun heals it.
 3. No `backend/Dockerfile` yet — full `docker compose up` build of `api` lands with the API/execution slice.
 4. News source is Cointelegraph (CoinDesk RSS bot-blocks scripts); URL env-configurable.
+5. Chop score v1 saturates at 100 on this week's real data (24h range 21% dominates) — pinned formula, rebalance weights only as v2; note in DECISIONS.md at results time.
+6. `pm_memory` view is `LIMIT 50` (PM reads 10 per symbol) — ceiling documented in schema comment.
+7. No `intents` table in CONTRACTS: full `OrderIntent` persists as an `agent_outputs` row (`stage='intent'`); the C3 gate must read the intent from there.
+8. `POST /api/runs` + SSE stream endpoints are C5 integration work — CLI is the only pipeline entrypoint so far.
 
 ## Decisions This Session
 
@@ -118,7 +123,9 @@ C1 complete and verified. Next: **C2** — LangGraph agent pipeline.
 - Default model is workhorse; `plan` is architect; subagents pin their own tier.
 - Market data is read from mainnet public endpoints in every mode; gate price checks use the order's target network.
 - C1: schema applied idempotently from `schema.sql` at startup (no alembic for this sprint); venue client injectable transport + recorded JSON fixtures so tests never hit the network; backfill window anchored to the current hour so reruns cover the same window.
+- C2: one OpenAI-compatible adapter serves both profiles; `config/models.yaml` holds env-var names, never keys; paid default is a cheap hosted model (user overrides via `PAID_LLM_*`); pipeline verified offline with FakeProvider because this machine has no live LLM — live runs recorded when keys arrive.
+- C2: intent stored as `agent_outputs(stage='intent')` + `decisions.intent_id` pointer (CONTRACTS has no intents table); budget charges persist after stage rows so a sibling budget raise can't cancel a finished stage.
 
 ## Files Touched This Session
 
-C1: `backend/pyproject.toml`, `backend/app/{config,db,news,backfill,datahealth,tools,api}.py`, `backend/app/schema.sql`, `backend/app/market/{rest,store,ws,live}.py`, `backend/tests/` + fixtures.
+C2: `backend/app/contracts.py`, `backend/app/agents/{chopscore,providers,prompts,persist,graph,runner,run,scoring}.py`, `config/models.yaml`, `backend/app/schema.sql` (+runs/agent_outputs/chop_scores/decisions/pm_memory), `backend/app/config.py`, `backend/tests/{test_chopscore,test_pipeline,test_providers}.py`, `docs/TOUR.md`.
