@@ -39,7 +39,7 @@ async def run_forever(
                         await on_message(msg)
                     except Exception:  # noqa: BLE001 — a bad message must not kill the feed
                         log.exception("ws message handler failed: %s", str(msg)[:200])
-        except (websockets.WebSocketException, OSError, asyncio.TimeoutError) as e:
+        except (TimeoutError, websockets.WebSocketException, OSError) as e:
             log.warning("ws dropped (%s); reconnecting in %.0fs", e, backoff)
         if stop_event and stop_event.is_set():
             return

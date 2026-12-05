@@ -17,7 +17,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 
 from app.config import settings
-from app.db import create_pool, init_db
+from app.db import init_db
 from app.market import store
 from app.market.rest import HyperliquidRest
 
@@ -89,7 +89,8 @@ async def backfill_symbol(pool, hl: HyperliquidRest, venue: str, symbol: str,
             await asyncio.sleep(0.25)
         await store.insert_funding(pool, rows)
         await mark_done(pool, venue, symbol, "funding", from_ts, to_ts)
-    counts["funding"] = await store.count_window(pool, "funding_rates", venue, symbol, from_ts, to_ts)
+    counts["funding"] = await store.count_window(
+        pool, "funding_rates", venue, symbol, from_ts, to_ts)
     return counts
 
 

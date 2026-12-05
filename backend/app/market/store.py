@@ -70,7 +70,8 @@ async def insert_oi(pool: asyncpg.Pool, rows: list[tuple]) -> None:
 
 
 async def insert_marks(pool: asyncpg.Pool, rows: list[tuple]) -> None:
-    await _insert_many(pool, "mark_prices", ["venue", "symbol", "ts", "mark_price", "oracle_price"], rows)
+    await _insert_many(
+        pool, "mark_prices", ["venue", "symbol", "ts", "mark_price", "oracle_price"], rows)
 
 
 async def insert_books(pool: asyncpg.Pool, rows: list[tuple]) -> None:
@@ -95,7 +96,7 @@ async def insert_news(pool: asyncpg.Pool, rows: list[tuple]) -> None:
 
 async def count_window(pool: asyncpg.Pool, table: str, venue: str, symbol: str,
                        from_ts: datetime, to_ts: datetime) -> int:
-    """Row count for a symbol's channel inside [from_ts, to_ts) — used by backfill reporting/tests."""
+    """Row count for a symbol's channel inside [from_ts, to_ts) — backfill reporting/tests."""
     sql = (f"SELECT count(*) FROM {table} "
            f"WHERE venue=$1 AND symbol=$4 AND ts>=$2 AND ts<$3")
     async with pool.acquire() as conn:

@@ -55,7 +55,8 @@ async def refresh(pool: asyncpg.Pool, symbols: list[str] | None = None,
                     gap = 0
                 stale = last_ts is None or (now - last_ts).total_seconds() > STALE_AFTER_S[channel]
                 await conn.execute(
-                    """INSERT INTO data_health (venue, symbol, channel, last_ts, gap_seconds, stale, checked_at)
+                    """INSERT INTO data_health
+                       (venue, symbol, channel, last_ts, gap_seconds, stale, checked_at)
                        VALUES ($1,$2,$3,$4,$5,$6,$7)
                        ON CONFLICT (venue, symbol, channel)
                        DO UPDATE SET last_ts=EXCLUDED.last_ts, gap_seconds=EXCLUDED.gap_seconds,

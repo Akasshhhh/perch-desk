@@ -49,14 +49,16 @@ class HyperliquidRest:
 
     # --- typed methods (raw venue field names preserved) ---
 
-    async def candles(self, symbol: str, interval: str, start_ms: int, end_ms: int | None = None) -> list[dict]:
+    async def candles(self, symbol: str, interval: str, start_ms: int,
+                      end_ms: int | None = None) -> list[dict]:
         """1h candleSnapshot: [{t, T, s, i, o, c, h, l, v, n}] — t/T in epoch ms."""
         req: dict = {"coin": symbol, "interval": interval, "startTime": start_ms}
         if end_ms is not None:
             req["endTime"] = end_ms
         return await self._post_info({"type": "candleSnapshot", "req": req})
 
-    async def funding_history(self, symbol: str, start_ms: int, end_ms: int | None = None) -> list[dict]:
+    async def funding_history(self, symbol: str, start_ms: int,
+                             end_ms: int | None = None) -> list[dict]:
         """Per-coin funding history: [{coin, fundingRate, premium, time}] — time in epoch ms."""
         payload: dict = {"type": "fundingHistory", "coin": symbol, "startTime": start_ms}
         if end_ms is not None:

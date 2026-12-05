@@ -9,8 +9,8 @@ import json
 import logging
 import re
 import xml.etree.ElementTree as ET
+from datetime import UTC
 from email.utils import parsedate_to_datetime
-from datetime import UTC, datetime
 
 import httpx
 
@@ -40,7 +40,8 @@ def _symbols(text: str) -> list[str]:
 
 
 def parse_feed(xml_bytes: bytes, source: str = SOURCE) -> list[tuple]:
-    """RSS 2.0 -> news row tuples (source, external_id, published_at, headline, body, url, symbols, raw)."""
+    """RSS 2.0 -> news rows (source, external_id, published_at,
+    headline, body, url, symbols, raw)."""
     root = ET.fromstring(xml_bytes)
     rows = []
     for item in root.findall(".//item"):
@@ -58,12 +59,13 @@ def parse_feed(xml_bytes: bytes, source: str = SOURCE) -> list[tuple]:
              "description": item.findtext("description")},
             default=str,
         )
-        rows.append((source, external_id, pub, headline, body, url, _symbols(headline + " " + body), raw))
+        rows.append((source, external_id, pub, headline, body, url,
+                     _symbols(headline + " " + body), raw))
     return rows
 
 
 async def ingest(pool, client: httpx.AsyncClient) -> int:
-    """Fetch, parse, insert. Returns new-row count (0 if feed unchanged). Idempotent per (source, external_id)."""
+    """Fetch, parse, insert; returns new-row count. Idempotent per (source, external_id)."""
     r = await client.get(settings.news_rss_url)
     r.raise_for_status()
     rows = parse_feed(r.content)
