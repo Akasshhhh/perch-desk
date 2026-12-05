@@ -5,12 +5,12 @@
 
 ## Current Focus
 
-C2 complete and verified (offline). Next: **C3** — deterministic risk gate + kill switch.
+C3 complete and verified. Next: **C4** — execution on testnet/mainnet/paper.
 
 ## Next Command
 
 ```
-/slice C3
+/slice C4
 ```
 
 ## Done
@@ -21,6 +21,7 @@ C2 complete and verified (offline). Next: **C3** — deterministic risk gate + k
 - [x] Git initialized, initial commit + granular-commit policy.
 - [x] **C1 market data** — verified: 30d backfill BTC/ETH/SOL 720 candles + 720 funding each, rerun identical counts, 0 duplicate keys, max gap 1h; `pytest -q` 15 passed; `ruff check .` clean; live as-of-yesterday-12:00UTC query over candles/funding/news leaked 0 rows; WS smoke 9 subscriptions 0 errors; news 30 ingested, rerun 0 new.
 - [x] **C2 agent pipeline** — verified offline: `pytest -q` **33 passed** (18 new), ruff clean; fake-provider BTC/ETH/SOL runs all `completed` with intent or no-trade, 14 `agent_outputs` per run with per-stage model/tokens/cost; chop score v1 persisted with components (BTC 100.0 = clamped: funding_z 1.18, 24h range 21.3%, 13 flips/7d); backdated run `--as-of 2026-12-04T12:00Z` correctly stamps runs + chop_scores; budget + repair/retry paths tested. **LIVE free+paid runs pending keys/Ollama — not claimed.**
+- [x] **C3 risk gate + kill switch** — verified: `pytest -q` **56 passed** (23 new), ruff clean; e2e fake run → intent → gate verdict pass 12/12 checks → approval `pending`; kill round trip with API **stopped**: engage → intent rejected `kill_switch: engaged for network paper`, no ticket → re-arm → next run passes; `UPDATE`/`DELETE` on `audit_log` raise (append-only trigger, re-proven live); mainnet config stricter on all 7 numeric keys + `locked: true`; operator `edit` to $999,999 re-gates → reject, ticket stays pending.
 
 ## Requirements checklist
 
@@ -47,13 +48,13 @@ C2 complete and verified (offline). Next: **C3** — deterministic risk gate + k
 - [~] Test: BTC run on free and paid ends in intent or explicit no-trade — fake-provider runs pass; live-tier runs pending keys
 
 ### C3 — Risk gate and kill switch
-- [ ] Deterministic gate, zero LLM
-- [ ] Per-network limits config (all 9 limits + stop requirement)
-- [ ] Append-only audit log with reasons
-- [ ] Approval default + auto opt-in
-- [ ] Kill switch: cancel orders, optional flatten, block new, re-arm; UI/chat/CLI
-- [ ] Unit test per limit rejects
-- [ ] Test: no agent/chat output can break a limit
+- [x] Deterministic gate, zero LLM — `app/risk/gate.py`, 12 checks, no model import anywhere under `app/risk/`
+- [x] Per-network limits config (all 9 limits + stop requirement) — `config/risk.{paper,testnet,mainnet}.yaml`; mainnet stricter on every numeric key + `locked: true` (asserted in tests)
+- [x] Append-only audit log with reasons — `gate_verdicts` + `audit_log` trigger-enforced; UPDATE/DELETE raise (verified live)
+- [x] Approval default + auto opt-in — `mode: approval` everywhere; auto skips the ticket, still gated + audited
+- [~] Kill switch: cancel orders, optional flatten, block new, re-arm; UI/chat/CLI — blocking + re-arm + CLI (API-down) proven; **cancel/flatten act on C4's execution layer** (flag recorded now); UI=C5, chat=C6
+- [x] Unit test per limit rejects — 23 tests, one per check with its reason
+- [x] Test: no agent/chat output can break a limit — operator `edit` to $999,999 re-gates → reject; `gate()` has no limits parameter (asserted)
 
 ### C4 — Execution (testnet/mainnet/paper)
 - [ ] One venue interface, three targets
@@ -116,6 +117,11 @@ C2 complete and verified (offline). Next: **C3** — deterministic risk gate + k
 6. `pm_memory` view is `LIMIT 50` (PM reads 10 per symbol) — ceiling documented in schema comment.
 7. No `intents` table in CONTRACTS: full `OrderIntent` persists as an `agent_outputs` row (`stage='intent'`); the C3 gate must read the intent from there.
 8. `POST /api/runs` + SSE stream endpoints are C5 integration work — CLI is the only pipeline entrypoint so far.
+9. Daily-loss check counts unrealized PnL only until C4 fills exist — extension point is check 8 in `app/risk/gate.py`.
+10. Append-only live enforcement is the DB trigger; `REVOKE UPDATE/DELETE` from a dedicated app role is deferred to the production role split (the single `desk` role also owns DDL) — noted in `schema.sql`.
+11. Kill switch records the `flatten` flag now; C4's execution layer acts on it and cancels open orders.
+12. `POST /api/kill-switch`, `POST /api/approvals/{id}/decide`, `GET /api/audit` are unauthenticated until the C5 operator session lands (flagged in code comments).
+13. `positions` table added in C3 (gate reads it for caps); C4 fills it from venue state.
 
 ## Decisions This Session
 
@@ -125,7 +131,8 @@ C2 complete and verified (offline). Next: **C3** — deterministic risk gate + k
 - C1: schema applied idempotently from `schema.sql` at startup (no alembic for this sprint); venue client injectable transport + recorded JSON fixtures so tests never hit the network; backfill window anchored to the current hour so reruns cover the same window.
 - C2: one OpenAI-compatible adapter serves both profiles; `config/models.yaml` holds env-var names, never keys; paid default is a cheap hosted model (user overrides via `PAID_LLM_*`); pipeline verified offline with FakeProvider because this machine has no live LLM — live runs recorded when keys arrive.
 - C2: intent stored as `agent_outputs(stage='intent')` + `decisions.intent_id` pointer (CONTRACTS has no intents table); budget charges persist after stage rows so a sibling budget raise can't cancel a finished stage.
+- C3: gate reads the intent from the `agent_outputs(stage='intent')` row (watch-list #7 honored, no new table); append-only enforced by a PL/pgSQL trigger on `gate_verdicts` + `audit_log`; the kill CLI requires `--reason` on both engage and re-arm so every transition is audited; limits come only from `config/risk.<network>.yaml` — `gate()` takes no limits argument, asserted in tests; gate runs only from the pipeline runner after the PM, never from an agent stage.
 
 ## Files Touched This Session
 
-C2: `backend/app/contracts.py`, `backend/app/agents/{chopscore,providers,prompts,persist,graph,runner,run,scoring}.py`, `config/models.yaml`, `backend/app/schema.sql` (+runs/agent_outputs/chop_scores/decisions/pm_memory), `backend/app/config.py`, `backend/tests/{test_chopscore,test_pipeline,test_providers}.py`, `docs/TOUR.md`.
+C3: `config/risk.{paper,testnet,mainnet}.yaml`, `backend/app/risk/{audit,limits,gate,kill,approvals}.py`, `backend/app/contracts.py` (+GateCheck/GateVerdict), `backend/app/schema.sql` (+gate_verdicts/audit_log/kill_switch/approvals/positions, append-only triggers), `backend/app/agents/{runner,run}.py` (gate after PM), `backend/app/api.py` (kill/approvals/audit routes), `backend/tests/test_risk.py`, `docs/TOUR.md`.
