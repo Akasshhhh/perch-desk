@@ -37,10 +37,10 @@ Never route to `$15`-pool models: `grok-4.7`, `qwen3.8-max`, `claude-haiku-5-5`,
 
 ## Git policy
 
-- Small atomic commits, one logical change each. Never squash. Never amend pushed history.
-- Format: `feat(C1): ...`, `fix(gate): ...`, `test(order): ...`, `docs: ...`, `chore: ...`.
-- Commit only files related to the change. Never commit `.env`, keys, dumps, or `node_modules`.
-- `git status` before every commit. No `git add -A` on a dirty tree with unrelated work.
+1. **Granular atomic commits.** Every slice lands as **3–6 logical commits as you build**, never one giant commit per slice. Example history for a data slice: `feat(data): add postgres schema and migrations` → `feat(data): add hyperliquid ws + rest client` → `feat(data): add idempotent 30d backfill` → `test(data): verify as_of filtering and backfill idempotency`. Never squash. Never amend pushed history.
+2. **Conventional prefixes.** `feat(scope):`, `fix(scope):`, `test(scope):`, `refactor(scope):`, `docs:`, `chore:`. Scopes: `data`, `agents`, `risk`, `exec`, `api`, `ui`, `copilot`, `evals`, `infra`.
+3. **Commit real fixes.** When a test or integration check fails and you fix it, land the fix as its own `fix(scope): ...` commit. Never amend or squash it away. These real bugs feed the C6 regression evals and the README.
+4. **Never commit secrets or untracked artifacts.** Before every commit, verify `git diff --cached` contains no `.env` files, keys, large dumps, `node_modules`, or venvs. Run `git status` first; no `git add -A` on a dirty tree with unrelated work.
 
 ## Context handoff protocol
 
