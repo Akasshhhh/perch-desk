@@ -1,21 +1,39 @@
 """FastAPI surface for C1: health, data health, point-in-time market reads.
+C3: kill switch, approvals, audit trail.
 
 `as_of` is optional on the HTTP boundary (browsers read "latest"); when omitted the
 server passes an explicit `now` into the tools — the tools themselves never
 default, so no path can leak future rows.
 """
+import json
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Literal
+from uuid import UUID
 
 from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
 
 from app import datahealth, tools
 from app.config import settings
 from app.db import init_db
+from app.risk import approvals, kill
 
 log = logging.getLogger("api")
+
+
+class KillSwitchBody(BaseModel):
+    engage: bool
+    flatten: bool = False
+    reason: str = Field(min_length=3)
+
+
+class ApprovalDecideBody(BaseModel):
+    action: Literal["approve", "reject", "edit"]
+    notional: Decimal | None = None
 
 
 @asynccontextmanager
@@ -84,3 +102,49 @@ async def market(symbol: str, as_of: datetime | None = None) -> dict:
         "orderbook": (await tools.orderbook(pool, symbol, as_of=at) or [None])[0],
         "news": await tools.news(pool, as_of=at, symbols=[symbol], limit=5),
     }
+
+
+# --- C3: risk surfaces. Auth/session is C5: every route below must eventually
+# require the operator session — agent/chat tokens can never reach them. ---
+
+
+@app.post("/api/kill-switch")
+async def kill_switch(body: KillSwitchBody) -> dict:
+    """Engage blocks new orders for the active network (flatten flag is acted on
+    by C4's execution layer); engage=false re-arms. Chat/agents may request an
+    ENGAGE (C6), but re-arm stays operator-only once C5 auth lands."""
+    pool = _pool()
+    network = settings.network
+    if body.engage:
+        await kill.engage(pool, network, actor="operator",
+                          reason=body.reason, flatten=body.flatten)
+    else:
+        await kill.re_arm(pool, network, actor="operator", reason=body.reason)
+    return await kill.state(pool, network)
+
+
+@app.post("/api/approvals/{intent_id}/decide")
+async def decide_approval(intent_id: UUID, body: ApprovalDecideBody) -> dict:
+    """Operator decision on a pending ticket. An edit re-gates: config wins."""
+    try:
+        return await approvals.decide(_pool(), intent_id, action=body.action,
+                                      notional=body.notional)
+    except approvals.ApprovalError as e:
+        raise HTTPException(409, str(e)) from e
+
+
+@app.get("/api/audit")
+async def audit_trail(limit: int = 50, offset: int = 0) -> dict:
+    """Read-only, newest-first window over the append-only audit log."""
+    limit = max(1, min(limit, 500))
+    offset = max(0, offset)
+    rows = await _pool().fetch(
+        """SELECT id, ts, actor, actor_type, action, network, run_id, order_id, payload
+           FROM audit_log ORDER BY id DESC LIMIT $1 OFFSET $2""", limit, offset)
+    return {"limit": limit, "offset": offset, "rows": [
+        {"id": r["id"], "ts": r["ts"].isoformat(), "actor": r["actor"],
+         "actor_type": r["actor_type"], "action": r["action"], "network": r["network"],
+         "run_id": str(r["run_id"]) if r["run_id"] else None,
+         "order_id": str(r["order_id"]) if r["order_id"] else None,
+         "payload": json.loads(r["payload"]) if r["payload"] else None}
+        for r in rows]}
