@@ -5,12 +5,12 @@
 
 ## Current Focus
 
-Workspace configured. Next: **C1** — market data + 30-day idempotent backfill.
+C1 complete and verified. Next: **C2** — LangGraph agent pipeline.
 
 ## Next Command
 
 ```
-/slice C1
+/slice C2
 ```
 
 ## Done
@@ -18,19 +18,20 @@ Workspace configured. Next: **C1** — market data + 30-day idempotent backfill.
 - [x] OpenCode workspace: `opencode.jsonc`, 5 subagents, 5 skills, 3 slash commands.
 - [x] Shared memory: `AGENTS.md`, `STATE.md`, `docs/CONTRACTS.md`.
 - [x] Repo scaffold: `backend/`, `frontend/`, `evals/`, `docker-compose.yml`, `Makefile`, `.env.example`, CI.
-- [x] Git initialized, initial commit.
+- [x] Git initialized, initial commit + granular-commit policy.
+- [x] **C1 market data** — verified: 30d backfill BTC/ETH/SOL 720 candles + 720 funding each, rerun identical counts, 0 duplicate keys, max gap 1h; `pytest -q` 15 passed; `ruff check .` clean; live as-of-yesterday-12:00UTC query over candles/funding/news leaked 0 rows; WS smoke 9 subscriptions 0 errors; news 30 ingested, rerun 0 new.
 
 ## Requirements checklist
 
 ### C1 — Perp market data, point in time
-- [ ] Hyperliquid REST + WS client (candles, funding, OI, mark, order book)
-- [ ] News/sentiment source stored with `published_at`
-- [ ] Rate limits, backoff, resubscribe on disconnect
-- [ ] Postgres schema + migrations for market tables
-- [ ] 30-day backfill for BTC/ETH/SOL, idempotent + resumable
-- [ ] Gap + stale detection exposed to API/UI
-- [ ] `as_of` enforced in every tool
-- [ ] Test: run backfill twice -> identical counts; as-of yesterday reads nothing newer
+- [x] Hyperliquid REST + WS client (candles, funding, OI, mark, order book) — `backend/app/market/rest.py`, `ws.py`, `live.py`
+- [x] News/sentiment source stored with `published_at` — Cointelegraph RSS, env-configurable URL
+- [x] Rate limits, backoff, resubscribe on disconnect — exponential backoff 429/5xx, WS 1s→60s resubscribe
+- [x] Postgres schema + migrations for market tables — `backend/app/schema.sql` (8 CONTRACTS tables, idempotent apply)
+- [x] 30-day backfill for BTC/ETH/SOL, idempotent + resumable — hour-anchored window, watermark, funding paged in 20d chunks
+- [x] Gap + stale detection exposed to API/UI — `backend/app/datahealth.py`, GET /api/data-health
+- [x] `as_of` enforced in every tool — kw-only `as_of`, `ts <= as_of` server-side
+- [x] Test: run backfill twice -> identical counts; as-of yesterday reads nothing newer — `test(data)` c063333, re-verified live
 
 ### C2 — Agents that think in perps
 - [ ] LangGraph: 3 parallel analysts with `as_of` tools
@@ -104,12 +105,20 @@ Workspace configured. Next: **C1** — market data + 30-day idempotent backfill.
 
 - None.
 
+### Watch list (not blockers)
+
+1. Live ctx snapshots write intra-hour `funding_rates` rows at receive time — C2's chop score must tolerate extra same-rate samples (or filter ctx writes to on-hour in a later `fix(data)` commit).
+2. Live forming candles are last-write-wins; a feed stop mid-hour leaves a partial candle until the next backfill rerun heals it.
+3. No `backend/Dockerfile` yet — full `docker compose up` build of `api` lands with the API/execution slice.
+4. News source is Cointelegraph (CoinDesk RSS bot-blocks scripts); URL env-configurable.
+
 ## Decisions This Session
 
 - Architect = `opencode-go/kimi-k3.1-pro`; workhorse = `opencode-go/glm-5.3`; fast = `opencode-go/deepseek-v4.1-flash`; micro = `opencode-go/mimo-v2.6-flash`; fallback = `opencode-go/iceman-contributor-free`.
 - Default model is workhorse; `plan` is architect; subagents pin their own tier.
 - Market data is read from mainnet public endpoints in every mode; gate price checks use the order's target network.
+- C1: schema applied idempotently from `schema.sql` at startup (no alembic for this sprint); venue client injectable transport + recorded JSON fixtures so tests never hit the network; backfill window anchored to the current hour so reruns cover the same window.
 
 ## Files Touched This Session
 
-`opencode.jsonc`, `.opencode/agents/*`, `.opencode/skills/*`, `AGENTS.md`, `STATE.md`, `docs/CONTRACTS.md`, scaffold + CI.
+C1: `backend/pyproject.toml`, `backend/app/{config,db,news,backfill,datahealth,tools,api}.py`, `backend/app/schema.sql`, `backend/app/market/{rest,store,ws,live}.py`, `backend/tests/` + fixtures.
