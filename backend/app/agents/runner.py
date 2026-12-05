@@ -1,7 +1,9 @@
 """One run: compute chop score -> gather point-in-time data -> walk the graph ->
-persist runs/chop_scores/decisions. Budget and stage failures end the run cleanly.
+persist runs/chop_scores/decisions -> gate the final intent -> open the
+approval ticket. Budget and stage failures end the run cleanly.
 
-No gate here (that is C3): the PM decision is advisory and persisted as such.
+The gate runs only here, after the PM — no agent stage can call it, and no
+order may exist without a persisted verdict.
 """
 from dataclasses import dataclass
 from datetime import datetime
@@ -15,6 +17,8 @@ from app.agents import chopscore, persist
 from app.agents.graph import BudgetExceeded, StageError, build_graph, initial_state
 from app.agents.providers import Budget, ProviderSet, build_providers, load_models_config
 from app.config import settings
+from app.risk import approvals
+from app.risk.gate import gate
 
 
 @dataclass
@@ -24,6 +28,7 @@ class RunOutcome:
     intent_id: UUID | None
     pm_action: str | None
     error: str | None
+    gate_verdict: str | None = None
 
 
 def hour_trunc(dt: datetime) -> datetime:
@@ -60,6 +65,7 @@ async def run_one(pool: asyncpg.Pool, symbol: str, as_of: datetime,
     error: str | None = None
     intent_id: UUID | None = None
     pm_action: str | None = None
+    gate_verdict: str | None = None
     try:
         chop = await chopscore.compute(pool, run_id, symbol, as_of)
         await persist.set_run_chop(pool, run_id, chop)
@@ -76,6 +82,13 @@ async def run_one(pool: asyncpg.Pool, symbol: str, as_of: datetime,
             await persist.insert_decision(
                 pool, run_id, intent_id=intent.intent_id, approved=pm.action != "reject",
                 action=pm.action, final_notional=pm.final_notional_usd, reasons=pm.reasons)
+            # gate the final intent (deterministic, audited, pass AND reject both
+            # persisted). A PM-rejected intent is gated for the record but never
+            # opens an approval ticket.
+            verdict = await gate(pool, intent)
+            gate_verdict = verdict.verdict
+            if verdict.verdict == "pass" and pm.action != "reject":
+                await approvals.create_pending(pool, verdict)
             status = "completed"
         else:
             status = "no_trade"
@@ -83,12 +96,14 @@ async def run_one(pool: asyncpg.Pool, symbol: str, as_of: datetime,
         status, error = "budget_exceeded", str(e)
     except StageError as e:
         status, error = "failed", str(e)
+    except Exception as e:  # gate/persist errors end the run with the cause recorded
+        status, error = "failed", str(e)
     finally:
         await persist.finish_run(pool, run_id, status=status,
                                  tokens_in=budget.tokens_in, tokens_out=budget.tokens_out,
                                  cost_usd=Decimal(str(round(budget.cost_usd, 6))),
                                  error=error)
-    return RunOutcome(run_id, status, intent_id, pm_action, error)
+    return RunOutcome(run_id, status, intent_id, pm_action, error, gate_verdict)
 
 
 __all__ = ["RunOutcome", "gather_data", "hour_trunc", "run_one"]

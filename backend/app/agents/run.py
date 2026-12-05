@@ -49,6 +49,7 @@ async def main_async() -> None:
         "run_id": str(outcome.run_id), "symbol": args.symbol, "as_of": as_of.isoformat(),
         "profile": profile, "status": outcome.status, "pm_action": outcome.pm_action,
         "intent_id": str(outcome.intent_id) if outcome.intent_id else None,
+        "gate_verdict": outcome.gate_verdict,
         "error": outcome.error, "tokens_in": budget.tokens_in,
         "tokens_out": budget.tokens_out, "cost_usd": round(budget.cost_usd, 6),
     }, indent=2))
