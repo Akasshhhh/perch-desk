@@ -40,6 +40,7 @@ async def insert_candles(pool: asyncpg.Pool, rows: list[tuple], upsert: bool = F
     if not rows:
         return
     conflict = (
+        "(venue, symbol, interval, ts) "
         "DO UPDATE SET open=EXCLUDED.open, high=EXCLUDED.high, low=EXCLUDED.low,"
         " close=EXCLUDED.close, volume=EXCLUDED.volume"
         if upsert
