@@ -105,3 +105,41 @@ Every important function in the project, with its purpose. **Each slice appends 
 ---
 *C2 note: live free-model and paid-model runs are pending an LLM endpoint/key; the FakeProvider smoke proves the pipeline, persistence and budget paths offline.*
 
+## C3 — Risk gate and kill switch
+
+### Limits — `config/risk.{paper,testnet,mainnet}.yaml`, `app/risk/limits.py`
+- `load_limits` — `limits.py:47` — loads the ACTIVE network's limits (`settings.network`) into a **frozen dataclass**: the yaml file is the only source, and frozen means nothing can patch a loaded limit in flight. Mainnet is stricter than testnet on every numeric limit AND carries `locked: true`.
+
+### Deterministic gate — `app/risk/gate.py` *(zero LLM, zero network)*
+- `evaluate` — `gate.py:82` — all **12 checks**, each producing a `GateCheck` (name, ok, observed, limit, reason): kill switch, network lock, symbol allowlist, order notional (max + $10 venue minimum), per-symbol position cap, total exposure cap, leverage, daily loss, limit/mark price band, data freshness, mandatory stop on open, reduce-only can't increase exposure. Any failure → `reject` with reasons.
+- `gather` — `gate.py:35` — the checks' inputs read once from the DB: kill_switch row, point-in-time mark (`ts <= as_of`), positions for the active network. Empty `positions` (no execution yet) = zero exposure.
+- `gate` — `gate.py:216` — the only entry point, and the signature takes **no limits argument**: nothing a caller passes can raise a limit. Loads config, gathers, evaluates, persists.
+- `persist_verdict` — `gate.py:193` — verdict + audit entry in ONE transaction, for BOTH pass and reject — no verdict exists unaudited, no order exists ungated.
+
+### Append-only audit — `app/schema.sql`, `app/risk/audit.py`
+- `forbid_mutation` trigger — `schema.sql` — UPDATE/DELETE on `gate_verdicts` and `audit_log` raise at the DB level. Correct by appending, never by editing history. Demo: `UPDATE audit_log ...` → exception.
+- `audit` — `audit.py:11` — the only write helper for `audit_log`; takes a pool or connection so the entry can live in the caller's transaction.
+
+### Kill switch — `app/risk/kill.py` *(no LLM, no market data, no API needed)*
+- `engage` / `re_arm` — `kill.py:20,36` — per-network row: engage blocks every new order (the gate reads it) and records actor + reason + optional flatten flag (C4's execution acts on it); re-arm is the operator-only unblock. Both audited.
+- CLI — `kill.py:74` — `python -m app.risk.kill --engage [--flatten] --reason <text>` / `--re-arm`. Works with the API process down — plain SQL against postgres.
+
+### Approvals — `app/risk/approvals.py`
+- `create_pending` — `approvals.py:32` — a PASS verdict in approval mode (the default everywhere) opens the operator ticket; auto mode skips it (still gated + audited).
+- `decide` — `approvals.py:62` — approve/reject/edit on a pending ticket, once. **An edit re-runs the gate on the new notional** — config always wins, the approval surface can never raise a limit.
+- `load_intent` — `approvals.py:51` — reads the intent from its persisted artifact (`agent_outputs.stage='intent'`, watch-list #7: there is no intents table).
+
+### Pipeline wiring — `app/agents/runner.py`
+- After the PM (and only there — no agent stage imports the gate): the final intent is gated, the verdict persisted, a pending ticket opened on pass. PM-rejected intents are gated for the record but open no ticket. No-trade runs skip the gate entirely.
+
+### API — `app/api.py`
+- `POST /api/kill-switch` — `api.py:118` — `{engage, flatten?, reason}`; engage or re-arm the active network. *(Auth is C5: operator session required; chat/agent tokens must never reach it.)*
+- `POST /api/approvals/{intent_id}/decide` — `api.py:131` — `{action, notional?}`; edit re-gates.
+- `GET /api/audit` — `api.py:139` — read-only paged window over the append-only log.
+
+### Demo cues (what to show on camera for C3)
+1. `python -m app.agents.run --symbol BTC --profile free --fake` → `gate_verdict: "pass"` + SQL: 12 PASS check rows + `approvals.status='pending'`.
+2. API down: `python -m app.risk.kill --engage --reason demo` → rerun the pipeline → `gate_verdict: "reject"`, reason `kill_switch: engaged`; `--re-arm` clears it.
+3. `UPDATE audit_log SET actor='x'` → exception: history is immutable.
+4. Edit a pending ticket to a $999,999 notional → the gate rejects it, ticket stays pending — config wins.
+
