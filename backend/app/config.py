@@ -11,7 +11,8 @@ class Settings(BaseSettings):
     hl_rest_url: str = "https://api.hyperliquid.xyz"
     hl_ws_url: str = "wss://api.hyperliquid.xyz/ws"
 
-    news_rss_url: str = "https://www.coindesk.com/arc/1.1/rss"
+    # Free RSS source, no API key. CoinDesk RSS is bot-challenge-blocked for scripts.
+    news_rss_url: str = "https://cointelegraph.com/rss"
 
     model_config = {"env_prefix": ""}
 
