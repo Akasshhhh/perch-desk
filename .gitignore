@@ -1,0 +1,28 @@
+# --- secrets / local ---
+.env
+.env.*
+!.env.example
+
+# --- python ---
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+coverage.xml
+htmlcov/
+
+# --- node / next ---
+node_modules/
+.next/
+out/
+dist/
+coverage/
+
+# --- data / assignment artifacts ---
+spec.txt
+/Multi-Agent Perp DEX Trading Desk.docx.pdf
+*.sqlite
+*.db
+pgdata/

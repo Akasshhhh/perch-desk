@@ -1,0 +1,228 @@
+# CONTRACTS.md — Canonical schemas, tables, and endpoints
+
+Single source of truth. Change this file in the same commit as the code that uses it.
+Times are UTC, stored as `timestamptz`. Money/size use `numeric`, never float.
+
+## Enums
+
+```python
+class Network(StrEnum):        PAPER="paper"; TESTNET="testnet"; MAINNET="mainnet"
+class Side(StrEnum):           BUY="buy"; SELL="sell"
+class OrderType(StrEnum):      MARKET="market"; LIMIT="limit"
+class TimeInForce(StrEnum):    GTC="Gtc"; IOC="Ioc"; ALO="Alo"
+class GateMode(StrEnum):       APPROVAL="approval"; AUTO="auto"
+class RunStatus(StrEnum):      QUEUED="queued"; RUNNING="running"; COMPLETED="completed"
+                               NO_TRADE="no_trade"; BUDGET_EXCEEDED="budget_exceeded"; FAILED="failed"
+class OrderState(StrEnum):
+    INTENT="intent"; CHECKED="checked"; SUBMITTED="submitted"; ACKNOWLEDGED="acknowledged"
+    PARTIALLY_FILLED="partially_filled"; FILLED="filled"; CANCELLED="cancelled"
+    REJECTED="rejected"; EXPIRED="expired"
+```
+
+Allowed transitions:
+
+```
+intent -> checked -> submitted -> acknowledged -> partially_filled -> filled
+                         |              |                |-> cancelled
+                         |              |-> rejected       |-> expired
+                         |-> rejected
+```
+
+`checked` is only reachable with a persisted `GateVerdict(verdict=pass)`.
+
+## PostgreSQL tables
+
+Market data is public mainnet data in every mode. Trading tables carry `network`.
+
+### Market data / C1
+
+| Table | Key | Columns |
+| --- | --- | --- |
+| `candles` | `unique(venue, symbol, interval, ts)` | `venue, symbol, interval, ts, open, high, low, close, volume, ingested_at` |
+| `funding_rates` | `unique(venue, symbol, ts)` | `venue, symbol, ts, rate, mark_price, ingested_at` |
+| `open_interest` | `unique(venue, symbol, ts)` | `venue, symbol, ts, oi, ingested_at` |
+| `mark_prices` | `unique(venue, symbol, ts)` | `venue, symbol, ts, mark_price, oracle_price, ingested_at` |
+| `orderbook_snapshots` | `unique(venue, symbol, ts)` | `venue, symbol, ts, bids jsonb, asks jsonb, ingested_at` |
+| `news_items` | `unique(source, external_id)` | `id, source, external_id, published_at, ingested_at, headline, body, url, symbols text[], raw jsonb` |
+| `data_health` | `unique(venue, symbol, channel)` | `venue, symbol, channel, last_ts, gap_seconds, stale, checked_at` |
+
+Backfill idempotency: `INSERT ... ON CONFLICT DO NOTHING`; watermark table `backfill_state(venue,symbol,channel,from_ts,to_ts,completed_at)`.
+
+### Runs / agents / C2
+
+| Table | Key | Columns |
+| --- | --- | --- |
+| `runs` | `id uuid pk` | `as_of, symbol, network, model_profile, status, chop_score, tokens_in, tokens_out, cost_usd, started_at, finished_at, error` |
+| `agent_outputs` | `id, run_id fk` | `run_id, role, stage, model, content jsonb, tokens_in, tokens_out, cost_usd, created_at` |
+| `chop_scores` | `unique(run_id, symbol)` | `run_id, symbol, as_of, score numeric(5,2), components jsonb, formula_version` |
+| `decisions` | `id, run_id fk` | `run_id, intent_id, approved bool, action, final_notional, reasons jsonb, horizon_h, pnl_usd, fees_usd, funding_usd, scored_at` |
+| `pm_memory` | view over `decisions` | last N scored decisions with outcome |
+
+### Gate / audit / C3
+
+| Table | Key | Columns |
+| --- | --- | --- |
+| `gate_verdicts` | `id uuid pk` | `intent_id, run_id, network, mode, verdict (pass/reject), checks jsonb, reasons text[], created_at` |
+| `audit_log` | `id bigserial pk` | `ts, actor, actor_type (operator/agent/system/chat), action, network, run_id, order_id, payload jsonb` |
+| `kill_switch` | `network pk` | `network, engaged bool, flatten bool, engaged_at, engaged_by, reason, updated_at` |
+| `approvals` | `intent_id pk` | `intent_id, run_id, status (pending/approved/rejected/edited), edited_notional, decided_by, decided_at` |
+
+`gate_verdicts` and `audit_log` are append-only: revoke `UPDATE, DELETE` from the app role and add a trigger that raises.
+
+### Execution / C4
+
+| Table | Key | Columns |
+| --- | --- | --- |
+| `orders` | `id uuid pk`, `unique(network, cloid)` | `id, run_id, intent_id, network, venue, symbol, side, order_type, tif, size, price, reduce_only, leverage, stop_price, take_profit, cloid, venue_oid, state, reject_reason, latency_ms, created_at, updated_at` |
+| `order_events` | `id bigserial pk` | `order_id, from_state, to_state, reason, payload jsonb, ts` |
+| `fills` | `unique(network, venue_fill_id)` | `order_id, network, venue_fill_id, price, size, fee_usd, ts` |
+| `positions` | `unique(network, symbol)` | `network, symbol, size, entry_price, mark_price, liquidation_price, unrealized_pnl, funding_paid, updated_at` |
+| `reconciliations` | `id bigserial pk` | `network, started_at, finished_at, diffs jsonb, resolved_by, resolved_at` |
+| `latency_samples` | `id bigserial pk` | `order_id, network, market_data_ts, ack_ts, latency_ms` |
+
+Paper and testnet rows carry their own `network` values; queries must always filter by it.
+
+## Pydantic schemas (backend/app/contracts.py)
+
+```python
+from datetime import datetime
+from decimal import Decimal
+from typing import Literal
+from uuid import UUID
+from pydantic import BaseModel, Field
+
+class OrderIntent(BaseModel):
+    intent_id: UUID
+    run_id: UUID
+    as_of: datetime
+    symbol: Literal["BTC", "ETH", "SOL"]
+    side: Side
+    notional_usd: Decimal = Field(gt=0)
+    order_type: OrderType
+    limit_price: Decimal | None = None
+    leverage: Decimal = Field(ge=1, le=20)
+    stop_loss: Decimal                    # mandatory on opening orders
+    take_profit: Decimal | None = None
+    reduce_only: bool = False
+    time_in_force: TimeInForce = TimeInForce.GTC
+    thesis: str = Field(min_length=10)
+    invalidation: str = Field(min_length=10)
+
+class GateCheck(BaseModel):
+    name: str
+    ok: bool
+    observed: str
+    limit: str
+    reason: str | None = None
+
+class GateVerdict(BaseModel):
+    verdict_id: UUID
+    intent_id: UUID
+    run_id: UUID
+    network: Network
+    mode: GateMode
+    verdict: Literal["pass", "reject"]
+    checks: list[GateCheck]
+    reasons: list[str] = []
+    created_at: datetime
+
+class ChopScore(BaseModel):
+    run_id: UUID
+    symbol: str
+    as_of: datetime
+    score: Decimal = Field(ge=0, le=100)
+    funding_z: Decimal
+    oi_change_pct: Decimal
+    range_pct: Decimal
+    funding_flips: int
+    components: dict[str, float]
+    formula_version: str = "v1"
+
+class OrderView(BaseModel):
+    id: UUID
+    network: Network
+    symbol: str
+    side: Side
+    state: OrderState
+    size: Decimal
+    price: Decimal | None
+    stop_price: Decimal | None
+    cloid: str
+    venue_oid: str | None
+    latency_ms: int | None
+```
+
+## TypeScript mirrors (frontend/lib/contracts.ts)
+
+```ts
+export type Network = "paper" | "testnet" | "mainnet";
+export type Side = "buy" | "sell";
+export type OrderState =
+  | "intent" | "checked" | "submitted" | "acknowledged"
+  | "partially_filled" | "filled" | "cancelled" | "rejected" | "expired";
+
+export interface OrderIntent {
+  intent_id: string; run_id: string; as_of: string;
+  symbol: "BTC" | "ETH" | "SOL"; side: Side;
+  notional_usd: string; order_type: "market" | "limit";
+  limit_price: string | null; leverage: string;
+  stop_loss: string; take_profit: string | null;
+  reduce_only: boolean; time_in_force: "Gtc" | "Ioc" | "Alo";
+  thesis: string; invalidation: string;
+}
+
+export interface GateCheck { name: string; ok: boolean; observed: string; limit: string; reason: string | null }
+export interface GateVerdict {
+  verdict_id: string; intent_id: string; run_id: string;
+  network: Network; mode: "approval" | "auto";
+  verdict: "pass" | "reject"; checks: GateCheck[]; reasons: string[]; created_at: string;
+}
+export interface ChopScore {
+  run_id: string; symbol: string; as_of: string; score: string;
+  funding_z: string; oi_change_pct: string; range_pct: string;
+  funding_flips: number; components: Record<string, number>; formula_version: string;
+}
+```
+
+Decimal is serialized as a string in JSON to avoid float drift.
+
+## FastAPI endpoints
+
+Auth: one operator session; all writes require it. Agent/chat tokens cannot call admin routes.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/health` | liveness + db + feed status |
+| GET | `/api/state` | network, model profile, kill switch, mainnet locked |
+| GET | `/api/data-health` | gaps, stale channels per symbol |
+| GET | `/api/market/{symbol}` | latest candles/funding/OI/mark/book with `as_of` |
+| POST | `/api/runs` | start run `{symbol, as_of?, model_profile?}` |
+| GET | `/api/runs` | list runs (paged) |
+| GET | `/api/runs/{id}` | run + agent outputs + intent + verdict |
+| GET | `/api/runs/{id}/stream` | SSE: `stage`, `agent_delta`, `agent_done`, `intent`, `verdict`, `done`, `error` |
+| POST | `/api/approvals/{intent_id}/decide` | `{action: approve/reject/edit, notional?}` |
+| GET | `/api/desk` | equity, positions, open orders, fills |
+| GET | `/api/history` | runs, decisions, orders, audit, cost, latency percentiles |
+| GET | `/api/audit` | append-only audit trail (paged, read-only) |
+| POST | `/api/kill-switch` | `{engage: bool, flatten?: bool, reason}` — operator or chat/kill CLI |
+| POST | `/api/network` | operator-only switch `{network}`; mainnet requires unlock |
+| POST | `/api/mainnet/unlock` | operator-only `{confirm: "UNLOCK MAINNET"}` |
+| POST | `/api/chat` | SSE chat `{message, run_id?}`; events: `token`, `tool`, `confirm_required`, `done` |
+| POST | `/api/chat/confirm` | `{confirm_id, edited_args?}` executes a pending write |
+
+Chat writes never execute on the chat call itself: they return `confirm_required`, and only `/api/chat/confirm` executes after an explicit UI confirmation.
+
+## Config files
+
+```
+config/risk.paper.yaml     # same keys as testnet, may be looser
+config/risk.testnet.yaml
+config/risk.mainnet.yaml   # locked=true, stricter limits, mode=approval
+config/models.yaml         # profile: free|paid, provider adapters, per-role overrides, budget
+```
+
+Required env (see `.env.example`): `DATABASE_URL`, `VENUE=hyperliquid`, `NETWORK=paper`, `MODEL_PROFILE=free`, `HL_TESTNET_*`, `HL_MAINNET_*`, `FREE_LLM_*`, `PAID_LLM_*`, `ALERT_WEBHOOK_URL`, `APP_SECRET`.
+
+## Ports
+
+FastAPI `8000`, Next.js `3000`, PostgreSQL `5432`. Docker Compose service names: `db`, `api`, `web`.

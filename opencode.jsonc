@@ -1,0 +1,44 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+
+  // Workhorse tier: default for every session.
+  "model": "opencode-go/glm-5.3",
+
+  // Loaded automatically into every agent, every session.
+  "instructions": ["AGENTS.md", "STATE.md", "docs/CONTRACTS.md"],
+
+  "agent": {
+    // Architect tier: design, contracts, hard async/WS/state-machine bugs, reviews.
+    "plan": {
+      "model": "opencode-go/kimi-k3.1-pro"
+    },
+    // Workhorse tier: default implementer, may delegate freely to subagents.
+    "build": {
+      "model": "opencode-go/glm-5.3",
+      "permission": {
+        "task": { "*": "allow" }
+      }
+    },
+    // Hidden maintenance agents: keep titles and summaries on the micro tier.
+    "title": { "model": "opencode-go/mimo-v2.6-flash" },
+    "summary": { "model": "opencode-go/mimo-v2.6-flash" }
+  },
+
+  "command": {
+    "slice": {
+      "description": "Implement one requirement slice (C1..C6), test it, update STATE.md, commit atomically",
+      "agent": "build",
+      "template": "Execute slice $1 of the Multi-Agent Perp DEX Trading Desk.\n\n1. Read STATE.md and docs/CONTRACTS.md first. Load the subagent-routing skill.\n2. Locate requirement $1 (C1..C6) in STATE.md and docs/CONTRACTS.md. If $1 is empty or not C1..C6, ask which slice and stop.\n3. Delegate implementation to exactly one cheapest capable subagent via subagent-routing:\n   - C1, C3, C4 -> backend-core\n   - C2, C6 -> ai-agents\n   - C5, tests, docker-compose, CI, README -> frontend-qa\n   - pure search / small config edits -> quick-worker\n   Pass file paths and contract section names, never pasted full files. Tell the subagent to read STATE.md + docs/CONTRACTS.md and return: files changed, tests run, open risks.\n4. Run the slice tests (make test or targeted pytest / npm test).\n5. Update STATE.md: tick $1 only if tests pass, add evidence (commands + results), set Current Focus and Next Command.\n6. Make ONE small atomic git commit: feat($1): <summary>. Never squash, never commit unrelated files, never commit secrets.\n\nIf tests fail: leave $1 unticked, record the failing test in STATE.md, and report. Do not mark done on partial work. Never route work to a $15-pool model (grok-4.7, qwen3.8-max, claude-haiku-5-5, deepseek-v4-pro)."
+    },
+    "handoff": {
+      "description": "Write a zero-context-loss handoff into STATE.md",
+      "agent": "build",
+      "template": "Write a context handoff into STATE.md so a fresh session can continue with zero loss.\n\n1. Read STATE.md and docs/CONTRACTS.md.\n2. Inspect git status, git diff, and the last 10 commits.\n3. Rewrite STATE.md sections: Done (requirement IDs + evidence), Current Focus, Next Command (exact next prompt/command), Open Blockers, Decisions This Session, Files Touched.\n4. Be concrete: file paths, test names, failing commands. No narrative.\n\nDo not commit unless I ask. Do not start new implementation work."
+    },
+    "review": {
+      "description": "Read-only architect audit of recent changes against project invariants",
+      "agent": "build",
+      "template": "Delegate a read-only audit of recent changes to the architect subagent. Load the subagent-routing skill first.\n\nAsk architect to review `git diff HEAD~1` (or the range I name) for:\n- Risk gate and kill switch contain zero LLM calls; limits are per-network config; approval is the default.\n- Mainnet is locked by default; only an operator can switch network or unlock; no agent/chat/tool path can.\n- Every agent/data tool filters by as_of and never returns future rows.\n- No keys, mnemonics, or secrets in repo, logs, prompts, browser payloads, or test output; testnet and mainnet keys are never loaded together.\n- Stop orders rest on the venue as reduce-only triggers; cloid idempotency; restart reconciliation reports diffs instead of overwriting.\n- Order state machine transitions are persisted and valid.\n\nReturn findings by severity with file:line. Do not edit files. Present the findings; do not fix unless I ask."
+    }
+  }
+}
