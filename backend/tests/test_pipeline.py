@@ -1,0 +1,247 @@
+"""Offline pipeline tests on the FakeProvider: repair loop, budget end, no-trade,
+scoring math, and the full-run smoke with per-role model override. No network LLM."""
+import json
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+import pytest
+
+from app.agents.persist import insert_agent_output, insert_decision, insert_run
+from app.agents.providers import (
+    Budget,
+    BudgetExceeded,
+    FakeProvider,
+    ProviderSet,
+    Usage,
+)
+from app.agents.runner import run_one
+from app.agents.scoring import compute_outcome, score_due
+from app.config import settings
+from app.contracts import AnalystReport
+from app.market import store
+
+T0 = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
+V = settings.venue
+
+
+async def seed_market(pool, hours=30):
+    """Hourly candles ending at T0 (latest close 100) + mild funding, no OI/news."""
+    await store.insert_candles(pool, [
+        (V, "BTC", "1h", T0 - timedelta(hours=h), "99", "102", "98", "100", "10")
+        for h in range(hours, -1, -1)])
+    await store.insert_funding(pool, [
+        (V, "BTC", T0 - timedelta(hours=h), "0.00001", None) for h in range(hours, -1, -1)])
+
+
+def fake_set(**per_provider) -> ProviderSet:
+    return ProviderSet({
+        "free": per_provider.pop("free", FakeProvider()),
+        "paid": per_provider.pop("paid", FakeProvider("fake-paid")),
+    }, per_provider.pop("overrides", {}))
+
+
+async def run_fake(pool, providers=None, budget=None, symbol="BTC", as_of=T0):
+    return await run_one(pool, symbol, as_of, "free", providers or fake_set(),
+                         budget or Budget(), {"profiles": {}})
+
+
+# --- (c) malformed JSON: repair/retry recovers, or fails the stage cleanly ---
+
+async def test_weak_json_repaired_on_provider_level():
+    """First reply malformed -> repair attempt returns valid -> stage completes."""
+    p = FakeProvider(weak_json_first=True)
+    report, usage = await p.complete(
+        "market_analyst", AnalystReport, "sys", json.dumps({"latest_close": "100"}))
+    assert isinstance(report, AnalystReport)
+    assert usage.tokens_in == 2 * (100 + len(json.dumps({"latest_close": "100"})) // 4)
+
+
+async def test_weak_json_always_fails_stage_cleanly(pool):
+    p = fake_set(free=FakeProvider(weak_json_always=True))
+    outcome = await run_fake(pool, p)
+    assert outcome.status == "failed"
+    assert "TraderPlan" in (outcome.error or "") or "AnalystReport" in (outcome.error or "")
+    row = await pool.fetchrow("SELECT status, error, finished_at FROM runs WHERE id=$1",
+                              outcome.run_id)
+    assert row["status"] == "failed" and row["error"] and row["finished_at"]
+    # nothing was tradeable, so no decision may exist even on failure
+    assert await pool.fetchval("SELECT count(*) FROM decisions") == 0
+
+
+# --- (d) per-run budget ends the run cleanly as budget_exceeded ---
+
+async def test_budget_exceeded_ends_run_cleanly(pool):
+    await seed_market(pool)
+    outcome = await run_fake(pool, budget=Budget(max_tokens=1))
+    assert outcome.status == "budget_exceeded"
+    assert "budget" in (outcome.error or "").lower() or "/" in (outcome.error or "")
+    row = await pool.fetchrow(
+        "SELECT status, finished_at, tokens_in, tokens_out FROM runs WHERE id=$1",
+        outcome.run_id)
+    assert row["status"] == "budget_exceeded" and row["finished_at"] is not None
+    assert row["tokens_in"] > 0 and row["tokens_out"] > 0
+    stages = await pool.fetchval("SELECT count(*) FROM agent_outputs WHERE run_id=$1",
+                                 outcome.run_id)
+    assert stages >= 1, "partial state must be persisted, not silently dropped"
+    # no decision can come out of a budget-ended run
+    assert await pool.fetchval("SELECT count(*) FROM decisions") == 0
+
+
+def test_budget_check_raises():
+    b = Budget(max_tokens=10, max_cost_usd=0.01)
+    b.add(Usage(tokens_in=20, tokens_out=0, cost_usd=0.0))
+    with pytest.raises(BudgetExceeded):
+        b.check()
+    b2 = Budget(max_tokens=10, max_cost_usd=0.01)
+    b2.add(Usage(tokens_in=0, tokens_out=0, cost_usd=1.0))
+    with pytest.raises(BudgetExceeded):
+        b2.check()
+
+
+# --- (e) no-trade is a first-class outcome ---
+
+async def test_no_trade_persists_valid_run_without_intent(pool):
+    await seed_market(pool)
+    outcome = await run_fake(pool, fake_set(free=FakeProvider(no_trade=True)))
+    assert outcome.status == "no_trade"
+    assert outcome.intent_id is None and outcome.pm_action is None
+    trader = await pool.fetchrow(
+        """SELECT content FROM agent_outputs WHERE run_id=$1 AND role='trader'""",
+        outcome.run_id)
+    content = json.loads(trader["content"])
+    assert content["action"] == "no_trade"
+    assert content["reason"]
+    assert await pool.fetchval(
+        "SELECT count(*) FROM agent_outputs WHERE run_id=$1 AND stage='intent'",
+        outcome.run_id) == 0, "no-trade must not persist an intent"
+    assert await pool.fetchval("SELECT count(*) FROM decisions") == 0
+
+
+# --- (f) decision scoring math with known fees and funding ---
+
+def test_compute_outcome_exact_math():
+    o = compute_outcome(side="buy", notional=1000.0, entry=100.0, exit=110.0,
+                        funding_sum=0.0024, fee_bps=7.0)
+    assert o["price_pnl"] == pytest.approx(100.0)
+    assert o["fees_usd"] == pytest.approx(1.4)      # 2 legs * 1000 * 7bps
+    assert o["funding_usd"] == pytest.approx(2.4)   # long pays positive funding
+    assert o["pnl_usd"] == pytest.approx(100.0 - 1.4 - 2.4)
+    short = compute_outcome(side="sell", notional=1000.0, entry=100.0, exit=90.0,
+                            funding_sum=0.0024, fee_bps=7.0)
+    assert short["price_pnl"] == pytest.approx(100.0)
+    assert short["funding_usd"] == pytest.approx(-2.4)  # short receives positive funding
+
+
+async def test_score_due_fills_decision_and_feeds_pm_memory(pool):
+    as_of = datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
+    run_id = await insert_run(pool, as_of=as_of, symbol="BTC", network="paper",
+                              model_profile="free")
+    # entry candle at as_of (close 100), exit candle 24h later (close 110)
+    await store.insert_candles(pool, [
+        (V, "BTC", "1h", as_of - timedelta(hours=1), "99", "101", "99", "99", "10"),
+        (V, "BTC", "1h", as_of, "100", "101", "99", "100", "10"),
+        (V, "BTC", "1h", as_of + timedelta(hours=24), "110", "111", "109", "110", "10"),
+    ])
+    # 24 hourly funding payments inside the holding window
+    await store.insert_funding(pool, [
+        (V, "BTC", as_of + timedelta(hours=h), "0.0001", None) for h in range(1, 25)])
+    await insert_decision(pool, run_id, intent_id=None, approved=True, action="approve",
+                          final_notional=Decimal("1000"), reasons=["smoke"])
+    await insert_agent_output(pool, run_id, role="trader", stage="intent",
+                              model="fake-free",
+                              content={"side": "buy", "notional_usd": "1000"}, usage=Usage())
+    await pool.execute("UPDATE runs SET finished_at = now() - interval '2 days' WHERE id=$1",
+                       run_id)
+
+    results = await score_due(pool)
+    assert len(results) == 1
+    r = results[0]
+    assert r["fees_usd"] == pytest.approx(1.4)
+    assert r["funding_usd"] == pytest.approx(2.4)
+    assert r["pnl_usd"] == pytest.approx(96.2)
+    row = await pool.fetchrow(
+        "SELECT pnl_usd, fees_usd, funding_usd, scored_at FROM decisions WHERE run_id=$1",
+        run_id)
+    assert row["scored_at"] is not None
+    assert float(row["pnl_usd"]) == pytest.approx(96.2)
+    # the pm_memory view now carries the scored outcome
+    mem = await pool.fetch("SELECT * FROM pm_memory WHERE run_id=$1", run_id)
+    assert len(mem) == 1 and float(mem[0]["pnl_usd"]) == pytest.approx(96.2)
+
+
+# --- (g) full-pipeline smoke: FakeProvider BTC run end to end ---
+
+async def test_full_smoke_run_intent_path_with_role_override(pool):
+    await seed_market(pool)
+    providers = ProviderSet(
+        {"free": FakeProvider("fake-free"), "paid": FakeProvider("fake-paid")},
+        overrides={"trader": "paid"})
+    outcome = await run_fake(pool, providers)
+    assert outcome.status in ("completed", "no_trade")
+    if outcome.status == "completed":
+        assert outcome.intent_id is not None
+        assert outcome.pm_action in ("approve", "resize", "reject")
+
+        rows = await pool.fetch(
+            "SELECT role, stage, model, tokens_in, tokens_out, cost_usd, content "
+            "FROM agent_outputs WHERE run_id=$1", outcome.run_id)
+        roles = {r["role"] for r in rows}
+        for expected in ("market_analyst", "derivs_analyst", "news_analyst",
+                         "bull", "bear", "judge", "trader",
+                         "risk_aggressive", "risk_neutral", "risk_conservative", "pm"):
+            assert expected in roles, f"stage {expected} not persisted"
+        assert all(r["tokens_in"] > 0 and r["tokens_out"] > 0
+                   for r in rows if r["stage"] != "intent")
+        # intent persisted as its own artifact row and traced to a stored close
+        intent_rows = [r for r in rows if r["stage"] == "intent"]
+        assert intent_rows and "stop_loss" in json.loads(intent_rows[0]["content"])
+        # per-role override honored: trader on the paid model, analysts on free
+        trader_models = {r["model"] for r in rows if r["role"] == "trader"}
+        assert trader_models == {"fake-paid"}, trader_models
+        assert {r["model"] for r in rows if r["role"] == "market_analyst"} == {"fake-free"}
+        # run-level tokens/cost recorded
+        run = await pool.fetchrow("SELECT tokens_in, tokens_out, cost_usd, chop_score, "
+                                  "status, finished_at FROM runs WHERE id=$1", outcome.run_id)
+        assert run["tokens_in"] > 0 and run["tokens_out"] > 0 and run["finished_at"]
+        assert run["chop_score"] is not None
+        assert await pool.fetchval("SELECT count(*) FROM chop_scores WHERE run_id=$1",
+                                   outcome.run_id) == 1
+        # decision row references the intent
+        d = await pool.fetchrow("SELECT * FROM decisions WHERE run_id=$1", outcome.run_id)
+        assert d["intent_id"] == outcome.intent_id
+
+
+async def test_full_smoke_weak_json_still_completes(pool):
+    """Every first reply malformed: the repair loop must carry the whole run."""
+    await seed_market(pool)
+    outcome = await run_fake(pool, fake_set(free=FakeProvider(weak_json_first=True)))
+    assert outcome.status in ("completed", "no_trade")
+    run = await pool.fetchrow("SELECT tokens_in, tokens_out FROM runs WHERE id=$1",
+                              outcome.run_id)
+    assert run["tokens_in"] > 0  # repair attempts are counted, spend is never hidden
+
+
+async def test_trader_prices_not_grounded_downgrades_to_no_trade(pool):
+    """A hallucinated stop far from any stored close must not become an intent."""
+    await seed_market(pool)
+    p = FakeProvider()
+    orig_payload = p._payload
+
+    def patched(role, ctx):
+        base = orig_payload(role, ctx)
+        if role == "trader":
+            base["stop_loss"] = "1.0"  # latest close is 100
+        return base
+
+    p._payload = patched  # inject one bad number into the canned trader reply
+    outcome = await run_fake(pool, fake_set(free=p))
+    assert outcome.status == "no_trade"
+    raw = json.loads((await pool.fetchrow(
+        "SELECT content FROM agent_outputs WHERE run_id=$1 AND stage='trader'",
+        outcome.run_id))["content"])
+    assert raw["action"] == "order" and raw["stop_loss"] == "1.0"  # audit trail kept
+    downgrade = json.loads((await pool.fetchrow(
+        "SELECT content FROM agent_outputs WHERE run_id=$1 AND stage='no_trade'",
+        outcome.run_id))["content"])
+    assert downgrade["action"] == "no_trade"
+    assert "grounded" in downgrade["reason"]
