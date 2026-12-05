@@ -1,0 +1,36 @@
+# Models are config: one provider interface, two adapters, free + paid profiles.
+# Keys NEVER live in this file or the repo — env only:
+#   FREE_LLM_BASE_URL / FREE_LLM_MODEL / FREE_LLM_API_KEY
+#   PAID_LLM_BASE_URL / PAID_LLM_MODEL / PAID_LLM_API_KEY
+# Defaults below point at a local Ollama so `free` works with zero setup.
+model_profile: free
+
+profiles:
+  free:
+    adapter: openai_compat
+    base_url_env: FREE_LLM_BASE_URL
+    model_env: FREE_LLM_MODEL
+    key_env: FREE_LLM_API_KEY
+    default_base_url: http://localhost:11434/v1
+    default_model: qwen2.5:7b
+    cost_per_1k_in: 0.0
+    cost_per_1k_out: 0.0
+  paid:
+    adapter: openai_compat
+    base_url_env: PAID_LLM_BASE_URL
+    model_env: PAID_LLM_MODEL
+    key_env: PAID_LLM_API_KEY
+    default_base_url: https://api.groq.com/openai/v1
+    default_model: llama-3.3-70b-versatile
+    cost_per_1k_in: 0.59
+    cost_per_1k_out: 0.79
+
+# Optional per-role overrides, e.g. route the trader to the paid profile:
+# roles:
+#   trader:
+#     profile: paid
+roles: {}
+
+budget:
+  max_tokens: 400000
+  max_cost_usd: 0.50
