@@ -1,0 +1,241 @@
+"""Deterministic risk gate: zero LLM, zero provider calls, zero network fetches.
+Reads the active network's limits from config (the only source) and its context
+from the DB, evaluates every check, and persists BOTH pass and reject verdicts
+plus an audit entry — there is no ungated path to an order.
+
+Only the runner (after the PM) or an operator surface may call `gate()`; no agent
+stage imports this module. The signature deliberately takes no limits argument:
+nothing a caller passes can raise a limit.
+"""
+import json
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
+from uuid import uuid4
+
+import asyncpg
+
+from app.config import settings
+from app.contracts import GateCheck, GateVerdict, Network, OrderIntent
+from app.risk.audit import audit
+from app.risk.limits import RiskLimits, load_limits
+
+MIN_NOTIONAL_USD = Decimal("10")  # venue minimum order notional, not per-network
+
+
+@dataclass
+class GateContext:
+    """Everything the checks observe, read once from the DB at gate time."""
+
+    kill_engaged: bool
+    mark: Decimal | None
+    data_ts: datetime | None
+    pos_size: Decimal            # current position on the intent's symbol
+    pos_mark: Decimal | None
+    total_exposure: Decimal      # sum |size| * mark over the network's positions
+    total_unrealized: Decimal    # sum unrealized_pnl over the network's positions
+
+
+async def gather(pool: asyncpg.Pool, symbol: str, network: str,
+                 as_of: datetime) -> GateContext:
+    """Point-in-time market reads (ts <= as_of) + current state for the network."""
+    async with pool.acquire() as conn:
+        kill = await conn.fetchval(
+            "SELECT engaged FROM kill_switch WHERE network=$1", network)
+        mark_row = await conn.fetchrow(
+            """SELECT mark_price, ts FROM mark_prices
+               WHERE venue=$1 AND symbol=$2 AND ts<=$3
+               ORDER BY ts DESC LIMIT 1""", settings.venue, symbol, as_of)
+        candle = await conn.fetchrow(
+            """SELECT close, ts FROM candles
+               WHERE venue=$1 AND symbol=$2 AND interval='1h' AND ts<=$3
+               ORDER BY ts DESC LIMIT 1""", settings.venue, symbol, as_of)
+        pos = await conn.fetchrow(
+            """SELECT size, mark_price FROM positions
+               WHERE network=$1 AND symbol=$2""", network, symbol)
+        agg = await conn.fetchrow(
+            """SELECT coalesce(sum(abs(size) * coalesce(mark_price, entry_price)), 0) AS exposure,
+                      coalesce(sum(unrealized_pnl), 0) AS pnl
+               FROM positions WHERE network=$1""", network)
+
+    mark = mark_row["mark_price"] if mark_row else candle["close"] if candle else None
+    ts = max((r["ts"] for r in (mark_row, candle) if r is not None), default=None)
+    return GateContext(
+        kill_engaged=bool(kill),
+        mark=mark, data_ts=ts,
+        pos_size=pos["size"] if pos else Decimal(0),
+        pos_mark=pos["mark_price"] if pos else None,
+        total_exposure=agg["exposure"], total_unrealized=agg["pnl"])
+
+
+def _check(name: str, ok: bool, observed: str, limit: str,
+           reason: str | None = None) -> GateCheck:
+    return GateCheck(name=name, ok=ok, observed=observed, limit=limit, reason=reason)
+
+
+def evaluate(intent: OrderIntent, lim: RiskLimits, ctx: GateContext,
+             now: datetime | None = None) -> GateVerdict:
+    """All 12 checks, every one producing a GateCheck row; any failure rejects."""
+    now = now or datetime.now(tz=UTC)
+    c: list[GateCheck] = []
+    n, lev = intent.notional_usd, intent.leverage
+
+    # 1. kill switch disengaged
+    c.append(_check("kill_switch", not ctx.kill_engaged,
+                    "engaged" if ctx.kill_engaged else "disengaged", "disengaged",
+                    None if not ctx.kill_engaged else
+                    f"kill_switch: engaged for network {settings.network}; new orders blocked"))
+
+    # 2. network unlocked and trading enabled (mainnet locked by default)
+    c.append(_check("network_locked", not lim.locked,
+                    "locked" if lim.locked else "unlocked", "unlocked",
+                    None if not lim.locked else
+                    "network_locked: mainnet is locked; operator unlock required"))
+
+    # 3. symbol allowlist
+    ok = intent.symbol in lim.symbol_allowlist
+    c.append(_check("symbol_allowlist", ok, intent.symbol,
+                    ",".join(lim.symbol_allowlist),
+                    None if ok else
+                    f"symbol_allowlist: {intent.symbol} not in allowlist"))
+
+    # 4. order notional within max and at/above venue minimum
+    ok = MIN_NOTIONAL_USD <= n <= lim.max_order_notional_usd
+    c.append(_check("order_notional", ok, str(n),
+                    f"{MIN_NOTIONAL_USD} <= n <= {lim.max_order_notional_usd}",
+                    None if ok else (
+                        f"order_notional: {n} above max_order_notional_usd "
+                        f"{lim.max_order_notional_usd}" if n > lim.max_order_notional_usd else
+                        f"order_notional: {n} below venue minimum {MIN_NOTIONAL_USD}")))
+
+    # 5. per-symbol position cap (reduce-only never adds)
+    cur = abs(ctx.pos_size) * (ctx.pos_mark or 0)
+    ok = intent.reduce_only or cur + n <= lim.max_position_per_symbol_usd
+    c.append(_check("position_cap", ok,
+                    "reduce-only" if intent.reduce_only else f"pos {cur} + order {n}",
+                    f"<= {lim.max_position_per_symbol_usd}",
+                    None if ok else
+                    f"position_cap: {cur} + {n} exceeds max_position_per_symbol_usd "
+                    f"{lim.max_position_per_symbol_usd}"))
+
+    # 6. total exposure cap (reduce-only never adds)
+    ok = intent.reduce_only or ctx.total_exposure + n <= lim.max_total_exposure_usd
+    c.append(_check("total_exposure", ok,
+                    "reduce-only" if intent.reduce_only
+                    else f"exposure {ctx.total_exposure} + order {n}",
+                    f"<= {lim.max_total_exposure_usd}",
+                    None if ok else
+                    f"total_exposure: {ctx.total_exposure} + {n} exceeds "
+                    f"max_total_exposure_usd {lim.max_total_exposure_usd}"))
+
+    # 7. leverage cap
+    ok = lev <= lim.max_leverage
+    c.append(_check("leverage", ok, str(lev), f"<= {lim.max_leverage}",
+                    None if ok else
+                    f"leverage: {lev} above max_leverage {lim.max_leverage}"))
+
+    # 8. daily loss cap: unrealized now; C4 adds realized from fills (same sum)
+    loss = -ctx.total_unrealized if ctx.total_unrealized < 0 else Decimal(0)
+    ok = loss <= lim.max_daily_loss_usd
+    c.append(_check("daily_loss", ok, f"{loss}",
+                    f"<= {lim.max_daily_loss_usd}",
+                    None if ok else
+                    f"daily_loss: {loss} exceeds max_daily_loss_usd {lim.max_daily_loss_usd}"))
+
+    # 9. limit price within band of mark
+    if intent.order_type == "market":
+        c.append(_check("price_band", True, "market order",
+                        f"within {lim.price_band_pct}% of mark"))
+    elif ctx.mark is None:
+        c.append(_check("price_band", False, "no mark price",
+                        f"within {lim.price_band_pct}% of mark",
+                        "price_band: no mark price stored at or before as_of"))
+    else:
+        dev = abs(intent.limit_price - ctx.mark) / ctx.mark * 100
+        ok = dev <= lim.price_band_pct
+        c.append(_check("price_band", ok, f"{dev:.4f}%",
+                        f"<= {lim.price_band_pct}%",
+                        None if ok else
+                        f"price_band: limit {intent.limit_price} deviates {dev:.4f}% from "
+                        f"mark {ctx.mark}; max {lim.price_band_pct}%"))
+
+    # 10. market data fresher than max age
+    if ctx.data_ts is None:
+        c.append(_check("data_freshness", False, "no market data",
+                        f"age <= {lim.max_data_age_seconds}s",
+                        "data_freshness: no stored market data at or before as_of"))
+    else:
+        age = (now - ctx.data_ts).total_seconds()
+        ok = age <= lim.max_data_age_seconds
+        c.append(_check("data_freshness", ok, f"{age:.0f}s",
+                        f"<= {lim.max_data_age_seconds}s",
+                        None if ok else
+                        f"data_freshness: data age {age:.0f}s exceeds "
+                        f"max_data_age_seconds {lim.max_data_age_seconds}"))
+
+    # 11. mandatory stop on opening orders
+    if intent.reduce_only or not lim.require_stop_on_open:
+        c.append(_check("stop_on_open", True,
+                        "reduce-only" if intent.reduce_only else "not required", "stop required"))
+    else:
+        ok = intent.stop_loss is not None and intent.stop_loss > 0
+        c.append(_check("stop_on_open", ok, str(intent.stop_loss), "stop_loss > 0",
+                        None if ok else
+                        "stop_on_open: opening order has no stop loss; "
+                        "require_stop_on_open is true"))
+
+    # 12. reduce-only cannot increase exposure
+    if not intent.reduce_only:
+        c.append(_check("reduce_only_increase", True, "not reduce-only", "cannot increase"))
+    elif ctx.pos_size == 0:
+        c.append(_check("reduce_only_increase", False, "no open position", "cannot increase",
+                        "reduce_only_increase: reduce-only order with no open position"))
+    else:
+        increases = (ctx.pos_size > 0 and intent.side == "buy") or \
+                    (ctx.pos_size < 0 and intent.side == "sell")
+        reason = "reduce_only_increase: side adds to the open position" if increases else None
+        c.append(_check("reduce_only_increase", not increases,
+                        f"pos {ctx.pos_size} side {intent.side}",
+                        "reduces position", reason))
+
+    reasons = [ch.reason for ch in c if not ch.ok]
+    return GateVerdict(
+        verdict_id=uuid4(), intent_id=intent.intent_id, run_id=intent.run_id,
+        network=Network(settings.network), mode=lim.mode,
+        verdict="reject" if reasons else "pass",
+        checks=c, reasons=reasons, created_at=now)
+
+
+async def persist_verdict(pool: asyncpg.Pool, v: GateVerdict, *, actor: str,
+                          actor_type: str) -> None:
+    """Verdict + audit entry in one transaction: no verdict exists unaudited."""
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(
+                """INSERT INTO gate_verdicts
+                   (id, intent_id, run_id, network, mode, verdict, checks, reasons)
+                   VALUES ($1,$2,$3,$4,$5,$6,$7,$8)""",
+                v.verdict_id, v.intent_id, v.run_id, v.network.value, v.mode.value,
+                v.verdict, json.dumps([ch.model_dump() for ch in v.checks], default=str),
+                v.reasons)
+            await audit(conn, actor=actor, actor_type=actor_type, action="gate",
+                        network=v.network.value, run_id=v.run_id,
+                        payload={"verdict": v.verdict, "mode": v.mode.value,
+                                 "intent_id": str(v.intent_id), "reasons": v.reasons,
+                                 "failed": [ch.name for ch in v.checks if not ch.ok]})
+
+
+async def gate(pool: asyncpg.Pool, intent: OrderIntent, *, actor: str = "runner",
+               actor_type: str = "system") -> GateVerdict:
+    """Gate one intent for the ACTIVE network: load config limits, read context,
+    evaluate, persist verdict + audit. The only entry point."""
+    network = settings.network
+    lim = load_limits(network)
+    ctx = await gather(pool, intent.symbol, network, intent.as_of)
+    v = evaluate(intent, lim, ctx)
+    await persist_verdict(pool, v, actor=actor, actor_type=actor_type)
+    return v
+
+
+__all__ = ["MIN_NOTIONAL_USD", "GateContext", "evaluate", "gate", "gather",
+           "persist_verdict"]

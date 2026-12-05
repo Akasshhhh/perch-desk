@@ -159,3 +159,85 @@ JOIN runs r ON r.id = d.run_id
 WHERE d.scored_at IS NOT NULL
 ORDER BY d.scored_at DESC
 LIMIT 50;
+
+-- --- C3: risk gate, audit, kill switch, approvals, per docs/CONTRACTS.md ---
+
+-- The C3 gate reads positions for its exposure/loss checks; the execution slice
+-- (C4) is what fills this table. Empty positions = zero exposure until then.
+CREATE TABLE IF NOT EXISTS positions (
+    network          text        NOT NULL,
+    symbol           text        NOT NULL,
+    size             numeric     NOT NULL,
+    entry_price      numeric,
+    mark_price       numeric,
+    liquidation_price numeric,
+    unrealized_pnl   numeric,
+    funding_paid     numeric,
+    updated_at       timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (network, symbol)
+);
+
+CREATE TABLE IF NOT EXISTS gate_verdicts (
+    id         uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+    intent_id  uuid        NOT NULL,
+    run_id     uuid        NOT NULL,
+    network    text        NOT NULL,
+    mode       text        NOT NULL,
+    verdict    text        NOT NULL CHECK (verdict IN ('pass', 'reject')),
+    checks     jsonb       NOT NULL,
+    reasons    text[]      NOT NULL DEFAULT '{}',
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS gate_verdicts_intent_idx ON gate_verdicts (intent_id);
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id         bigserial  PRIMARY KEY,
+    ts         timestamptz NOT NULL DEFAULT now(),
+    actor      text        NOT NULL,
+    actor_type text        NOT NULL CHECK (actor_type IN ('operator','agent','system','chat')),
+    action     text        NOT NULL,
+    network    text        NOT NULL,
+    run_id     uuid,
+    order_id   uuid,
+    payload    jsonb
+);
+CREATE INDEX IF NOT EXISTS audit_log_run_idx ON audit_log (run_id);
+
+CREATE TABLE IF NOT EXISTS kill_switch (
+    network    text        PRIMARY KEY,
+    engaged    boolean     NOT NULL DEFAULT false,
+    flatten    boolean     NOT NULL DEFAULT false,
+    engaged_at timestamptz,
+    engaged_by text,
+    reason     text,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    intent_id       uuid        PRIMARY KEY,
+    run_id          uuid        NOT NULL,
+    status          text        NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending','approved','rejected','edited')),
+    edited_notional numeric,
+    decided_by      text,
+    decided_at      timestamptz
+);
+
+-- gate_verdicts and audit_log are append-only: correct by appending, never by
+-- editing history. The trigger raises on UPDATE/DELETE for every role, including
+-- the current app role (`desk` also owns DDL for schema re-apply, so a REVOKE
+-- would break startup here; the revoke lands with the production role split).
+CREATE OR REPLACE FUNCTION forbid_mutation() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION '% on % is forbidden (append-only)', TG_OP, TG_TABLE_NAME;
+END $$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS gate_verdicts_append_only ON gate_verdicts;
+CREATE TRIGGER gate_verdicts_append_only
+    BEFORE UPDATE OR DELETE ON gate_verdicts
+    FOR EACH ROW EXECUTE FUNCTION forbid_mutation();
+
+DROP TRIGGER IF EXISTS audit_log_append_only ON audit_log;
+CREATE TRIGGER audit_log_append_only
+    BEFORE UPDATE OR DELETE ON audit_log
+    FOR EACH ROW EXECUTE FUNCTION forbid_mutation();

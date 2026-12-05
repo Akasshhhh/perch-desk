@@ -42,6 +42,11 @@ class RunStatus(StrEnum):
     FAILED = "failed"
 
 
+class GateMode(StrEnum):
+    APPROVAL = "approval"
+    AUTO = "auto"
+
+
 class OrderIntent(BaseModel):
     intent_id: UUID
     run_id: UUID
@@ -71,6 +76,31 @@ class ChopScore(BaseModel):
     funding_flips: int
     components: dict[str, float]
     formula_version: str = "v1"
+
+
+class GateCheck(BaseModel):
+    """One limit evaluation: observed vs limit, pass/fail, and the reject reason."""
+
+    name: str
+    ok: bool
+    observed: str
+    limit: str
+    reason: str | None = None
+
+
+class GateVerdict(BaseModel):
+    """Deterministic gate output — persisted for BOTH pass and reject. `checked`
+    is the only state an order may reach with a pass verdict on record."""
+
+    verdict_id: UUID
+    intent_id: UUID
+    run_id: UUID
+    network: Network
+    mode: GateMode
+    verdict: Literal["pass", "reject"]
+    checks: list[GateCheck]
+    reasons: list[str] = []
+    created_at: datetime
 
 
 # --- structured outputs per pipeline role ---

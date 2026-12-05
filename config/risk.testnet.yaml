@@ -1,0 +1,13 @@
+# C3 risk limits, testnet network. Stricter than paper on every numeric limit.
+# This file is the ONLY source of limits — no env var, function argument, or API
+# call can override or raise anything here. Keys per docs/CONTRACTS.md.
+symbol_allowlist: [BTC, ETH, SOL]
+max_order_notional_usd: 2000
+max_position_per_symbol_usd: 6000
+max_total_exposure_usd: 12000
+max_leverage: 5
+max_daily_loss_usd: 200
+price_band_pct: 3.0
+max_data_age_seconds: 3600
+require_stop_on_open: true
+mode: approval
