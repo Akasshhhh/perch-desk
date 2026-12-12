@@ -1,11 +1,13 @@
 """Deterministic funding/OI chop score — pure Python, zero LLM.
 
-v1 formula (per the perp-agent-pipeline skill):
+v2 formula (v1 per the skill, then term-clipped after the 2026-12-12 test runs
+showed v1 saturating at 100 whenever any single component was extreme — every
+live run then declined to trade):
     chop = clamp(0, 100,
-                 30 * abs(funding_z) / 3
-               + 30 * oi_change_pct / 0.10
-               + 20 * range_pct / 0.06
-               + 20 * funding_flips / 4)
+                 30 * min(abs(funding_z) / 3, 1)
+               + 30 * min(abs(oi_change_pct) / 0.10, 1)
+               + 20 * min(range_pct / 0.06, 1)
+               + 20 * min(funding_flips / 4, 1))
 
 Components over the point-in-time series (all rows ts <= as_of):
   funding_z       latest funding rate vs the 30d deduped series (z-score)
@@ -27,7 +29,7 @@ import asyncpg
 from app import tools
 from app.contracts import ChopScore
 
-FORMULA_VERSION = "v1"
+FORMULA_VERSION = "v2"
 
 
 def dedupe_consecutive(rows: list[dict]) -> list[dict]:
@@ -89,8 +91,15 @@ def clamp(lo: float, hi: float, v: float) -> float:
 
 
 def score_from_components(fz: float, oi: float, rng: float, flips: int) -> float:
-    return clamp(0.0, 100.0,
-                 30 * abs(fz) / 3 + 30 * oi / 0.10 + 20 * rng / 0.06 + 20 * flips / 4)
+    """v2: each term is clipped to its weight before summing, so one extreme
+    component (e.g. a 21% 24h range) can no longer saturate the whole score —
+    the v1 failure seen in the 2026-12-12 test runs (every live run = no_trade).
+    Max 100 only when ALL four components are at their extreme."""
+    terms = (30 * min(abs(fz) / 3, 1.0),
+             30 * min(abs(oi) / 0.10, 1.0),
+             20 * min(rng / 0.06, 1.0),
+             20 * min(flips / 4, 1.0))
+    return round(clamp(0.0, 100.0, sum(terms)), 2)
 
 
 async def compute(pool: asyncpg.Pool, run_id: UUID, symbol: str,
@@ -114,6 +123,7 @@ async def compute(pool: asyncpg.Pool, run_id: UUID, symbol: str,
         oi_change_pct=Decimal(str(round(oi_chg, 4))),
         range_pct=Decimal(str(round(rng, 4))),
         funding_flips=flips,
+        formula_version=FORMULA_VERSION,
         components={"funding_z": fz, "oi_change_pct": oi_chg,
                     "range_pct": rng, "funding_flips": float(flips)},
     )

@@ -29,8 +29,11 @@ async def main_async() -> None:
     ap.add_argument("--config", default=None, help="models.yaml path")
     args = ap.parse_args()
 
+    # Live runs default to NOW (not hour-truncated): the gate's freshness check
+    # reads mark snapshots written intra-hour, which an hour-truncated as_of
+    # would (correctly) treat as future data and always reject.
     as_of = hour_trunc(datetime.fromisoformat(args.as_of)) if args.as_of \
-        else hour_trunc(datetime.now(UTC))
+        else datetime.now(UTC).replace(microsecond=0)
     cfg = load_models_config(args.config)
     profile = args.profile or cfg.get("model_profile", "free")
     if args.fake:

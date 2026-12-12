@@ -17,8 +17,13 @@ description: LangGraph perp pipeline rules: as_of filtering, deterministic chop 
 Computed in Python, stored per run, never by an LLM.
 
 ```python
+# v2 (2026-12-12): each term clipped to its weight before summing, so one extreme
+# component cannot saturate the score. v1 did 30*abs(funding_z)/3 + 30*oi/0.10
+# + 20*range_pct/0.06 + 20*flips/4 then clamped — a 21% range alone returned 100
+# and every live run declined to trade.
 # components: funding_z (vs 30d), oi_change_pct (24h), range_pct (24h), funding_sign_flips (7d)
-chop = clamp(0, 100, 30 * abs(funding_z) / 3 + 30 * oi_change_pct / 0.10 + 20 * range_pct / 0.06 + 20 * flips / 4)
+chop = clamp(0, 100, 30 * min(abs(funding_z) / 3, 1) + 30 * min(abs(oi_change_pct) / 0.10, 1)
+             + 20 * min(range_pct / 0.06, 1) + 20 * min(flips / 4, 1))
 ```
 
 - Persist `chop_scores` with `run_id`, `symbol`, `as_of`, `score`, `components`, `formula_version`.

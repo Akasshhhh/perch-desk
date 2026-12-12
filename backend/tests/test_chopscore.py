@@ -33,22 +33,27 @@ async def test_chop_deterministic_in_range_and_persisted(pool):
     b = await chopscore.compute(pool, run_id, "BTC", T0)
     assert a == b, "chop score is not deterministic"
     assert 0 <= float(a.score) <= 100
-    assert a.formula_version == "v1"
+    assert a.formula_version == "v2"
     assert set(a.components) == {"funding_z", "oi_change_pct", "range_pct", "funding_flips"}
 
     await set_run_chop(pool, run_id, a)
     row = await pool.fetchrow("SELECT * FROM chop_scores WHERE run_id=$1", run_id)
-    assert row is not None and row["formula_version"] == "v1"
+    assert row is not None and row["formula_version"] == "v2"
     assert float(row["score"]) == float(a.score)
 
 
-async def test_chop_formula_matches_skill_v1(pool):
-    """score == clamp(30|z|/3 + 30*oi/0.10 + 20*range/0.06 + 20*flips/4, 0, 100)."""
-    expected = chopscore.score_from_components(
-        1.5, 0.05, 0.03, 2)  # 15 + 15 + 10 + 10 = 50
+async def test_chop_formula_matches_skill_v2(pool):
+    """v2: per-term clipped then summed — 30*min(|z|/3,1) + 30*min(|oi|/.10,1)
+    + 20*min(range/.06,1) + 20*min(flips/4,1). One extreme term cannot saturate."""
+    expected = chopscore.score_from_components(1.5, 0.05, 0.03, 2)  # 15+15+10+10 = 50
     assert abs(expected - 50.0) < 1e-9
-    assert chopscore.score_from_components(99, 99, 99, 99) == 100.0  # clamped
-    assert chopscore.score_from_components(0, -99, 0, 0) == 0.0     # clamped, negative oi
+    # v1 would return 100 here (range term alone: 20*99/0.06); v2 clips to 20.
+    assert chopscore.score_from_components(0, 0, 99, 0) == 20.0
+    # all extremes still max out
+    assert chopscore.score_from_components(99, 99, 99, 99) == 100.0
+    # |oi| churn in either direction is extreme chop (v2 uses abs; v1's signed
+    # term let a large negative OI change cancel the whole score).
+    assert chopscore.score_from_components(0, -99, 0, 0) == 30.0
 
 
 async def test_intra_hour_duplicate_funding_does_not_distort_z(pool):
