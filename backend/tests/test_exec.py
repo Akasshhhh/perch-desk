@@ -1107,7 +1107,8 @@ async def test_stop_is_sized_to_the_fill_and_resized_when_more_fills(pool):
     assert stop["state"] == "acknowledged" and stop["reduce_only"] is True
 
     later = FakeVenue(venue_status="filled",
-                      venue_fills=[{"tid": "t2", "px": "100", "sz": "3", "fee": "0.2"}])
+                      venue_fills=[{"tid": "t1", "px": "100", "sz": "2", "fee": "0.2"},
+                                   {"tid": "t2", "px": "100", "sz": "3", "fee": "0.2"}])
     out = await exec_runner.ingest_order(pool, res.order_id, venue=later)
     assert out.state == "filled"
     assert Decimal(await pool.fetchval("SELECT filled_size FROM orders WHERE id=$1",
@@ -1276,3 +1277,102 @@ async def test_decision_that_lands_after_the_claim_wins(pool, monkeypatch):
     res = await execute_approved(pool, intent.intent_id)
     assert res.status == "refused" and "ticket_changed_after_claim" in res.reason
     assert await pool.fetchval("SELECT count(*) FROM orders") == 0
+
+
+# --- second independent review: fills, expiry, kill ordering ----------------
+
+
+async def test_ack_fills_come_from_the_venue_not_the_ack_aggregate(pool):
+    """Single source: the ack is only a fallback. When the venue has per-fill tids
+    for the cloid, those are what is recorded — no fabricated `<cloid>:0` row."""
+    _run_id, intent = await seed_run(pool, notional="500")   # size 5
+    fake = FakeVenue(venue_fills=[{"tid": "t1", "px": "100", "sz": "2", "fee": "0.1"},
+                                  {"tid": "t2", "px": "100", "sz": "3", "fee": "0.2"},
+                                  {"tid": "t3", "px": "100", "sz": "0", "fee": "0"}])
+    res = await execute_approved(pool, intent.intent_id, venue=fake)
+    assert res.state == "filled" and Decimal(res.filled_size) == 5
+    ids = [r["venue_fill_id"] for r in await pool.fetch(
+        "SELECT venue_fill_id FROM fills WHERE order_id=$1 ORDER BY id", res.order_id)]
+    assert sorted(ids) == ["t1", "t2"]                       # real tids only
+    assert Decimal((await pool.fetchrow(
+        "SELECT size FROM positions WHERE network=$1 AND symbol='BTC'", NET))["size"]) == 5
+
+
+async def test_partial_ack_then_fill_feed_never_double_counts(pool):
+    """Blocker 1: a 40% ack fill + a 100% fill set used to read 140% filled and move
+    a position nobody held. The venue's set supersedes the ack aggregate."""
+    _run_id, intent = await seed_run(pool, with_ticket=False, notional="500")
+    await pool.execute(
+        "INSERT INTO approvals (intent_id, run_id, status) VALUES ($1,$2,'approved')",
+        intent.intent_id, intent.run_id)
+    # the venue has no per-fill detail at ack time: 40% of 5 fills, fallback recorded
+    first = await execute_approved(pool, intent.intent_id,
+                                   venue=FakeVenue(fill_size=Decimal("2")))
+    assert first.state == "partially_filled"
+    cloid = om.derive_cloid(intent.intent_id, "entry", 0)
+    assert await pool.fetchval(
+        "SELECT count(*) FROM fills WHERE order_id=$1 AND venue_fill_id LIKE $2",
+        first.order_id, f"{cloid}:%") == 1
+    assert Decimal((await pool.fetchrow(
+        "SELECT size FROM positions WHERE network=$1 AND symbol='BTC'", NET))["size"]) == 2
+
+    # the fills feed catches up with the whole order, split 1 + 4 (nothing here
+    # matches the 2.0 aggregate by size, so a tolerance match alone would miss it)
+    later = FakeVenue(venue_status="filled",
+                      venue_fills=[{"tid": "a1", "px": "100", "sz": "1", "fee": "0.1"},
+                                   {"tid": "a2", "px": "101", "sz": "4", "fee": "0.2"}])
+    out = await exec_runner.ingest_order(pool, first.order_id, venue=later)
+    assert out.state == "filled"
+    assert Decimal(await pool.fetchval("SELECT filled_size FROM orders WHERE id=$1",
+                                       first.order_id)) == 5          # not 7
+    assert Decimal((await pool.fetchrow(
+        "SELECT size FROM positions WHERE network=$1 AND symbol='BTC'", NET))["size"]) == 5
+    assert await pool.fetchval(
+        "SELECT count(*) FROM fills WHERE order_id=$1", first.order_id) == 2
+    assert await pool.fetchval(
+        "SELECT count(*) FROM fills WHERE order_id=$1 AND venue_fill_id LIKE $2",
+        first.order_id, f"{cloid}:%") == 0                             # aggregate gone
+    stop = await pool.fetchrow(
+        """SELECT size, state FROM orders
+            WHERE parent_order_id=$1 AND order_role='stop'
+              AND state <> ALL($2::text[])""", first.order_id, sorted(om.TERMINAL))
+    assert stop is not None and Decimal(stop["size"]) == 5
+
+
+async def test_ack_without_venue_fill_detail_persists_one_fallback_fill(pool):
+    """Paper, or a venue that has not indexed the order yet: the ack aggregate is
+    the only record, and dropping it would make the gate read flat exposure."""
+    _run_id, intent = await seed_run(pool, notional="500")
+    res = await execute_approved(pool, intent.intent_id, venue=FakeVenue(venue_fills=[]))
+    assert res.state == "filled"
+    fills = await pool.fetch(
+        "SELECT venue_fill_id, size FROM fills WHERE order_id=$1", res.order_id)
+    assert len(fills) == 1 and Decimal(fills[0]["size"]) == 5
+    assert om.is_fabricated(fills[0]["venue_fill_id"],
+                            om.derive_cloid(intent.intent_id, "entry", 0))
+
+
+async def test_partial_order_that_fills_more_keeps_ingesting(pool):
+    """A partially filled order that fills more is still `partially_filled`: there is
+    no state move, but the size, the position and an event must still land."""
+    _run_id, intent = await seed_run(pool, with_ticket=False, notional="500")
+    await pool.execute(
+        "INSERT INTO approvals (intent_id, run_id, status) VALUES ($1,$2,'approved')",
+        intent.intent_id, intent.run_id)
+    first = await execute_approved(pool, intent.intent_id,
+                                   venue=FakeVenue(fill_size=Decimal("2")))
+    assert first.state == "partially_filled"
+
+    later = FakeVenue(venue_status="open",
+                      venue_fills=[{"tid": "b1", "px": "100", "sz": "2", "fee": "0.1"},
+                                   {"tid": "b2", "px": "100", "sz": "1", "fee": "0.1"}])
+    out = await exec_runner.ingest_order(pool, first.order_id, venue=later)
+    assert out.state == "partially_filled"
+    assert Decimal(await pool.fetchval("SELECT filled_size FROM orders WHERE id=$1",
+                                       first.order_id)) == 3
+    assert Decimal((await pool.fetchrow(
+        "SELECT size FROM positions WHERE network=$1 AND symbol='BTC'", NET))["size"]) == 3
+    assert await pool.fetchval(
+        """SELECT count(*) FROM order_events
+            WHERE order_id=$1 AND reason='fill_ingested'""", first.order_id) == 1
+

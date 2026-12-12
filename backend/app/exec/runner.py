@@ -303,9 +303,23 @@ def _venue_truth(status: dict | None) -> tuple[str | None, str | None]:
     return st, (str(order["oid"]) if order.get("oid") is not None else None)
 
 
+async def _venue_fills(venue: Venue, cloid: str) -> list[dict]:
+    """The venue's own fills for this cloid, or [] when it has none or cannot say.
+
+    A failure here is not an error: the caller falls back to the ack aggregate, which
+    is what the state transition records in the same transaction.
+    """
+    try:
+        return await venue.fills_by_cloid(cloid) or []
+    except Exception:  # noqa: BLE001 — the ack aggregate is the fallback record
+        log.exception("fill lookup failed for %s", cloid)
+        return []
+
+
 def _fill_rows(fills: list[dict], cloid: str, network: str, symbol: str,
                side: str) -> list[dict]:
-    """Venue fills -> `apply_fill` kwargs. Idempotent on (network, venue_fill_id)."""
+    """Venue fills -> `apply_fill` kwargs. Idempotent on (network, venue_fill_id);
+    the `<cloid>:<i>` fallback only stands in for a venue that sends no tid."""
     rows = []
     for i, f in enumerate(fills or ()):
         sz, px = _dec(f.get("sz") or f.get("size")), _dec(f.get("px") or f.get("price"))
@@ -387,15 +401,21 @@ async def _absorb(pool: asyncpg.Pool, order_id: UUID, *, venue: Venue, network: 
     target = _venue_target(vstatus, filled_total, Decimal(row["size"]))
     steps = _path(row["state"], target, bool(fill_rows))
     if not steps:
-        return ExecResult(status="noop", order_id=order_id, state=row["state"],
-                          reason=f"already {row['state']} (venue reports {vstatus})")
-
-    for i, step in enumerate(steps):
-        await om.transition(
-            pool, order_id, step, reason=reason,
-            payload={"venue_status": vstatus, "fills": len(fill_rows)},
-            sets={"venue_oid": oid} if oid and i == len(steps) - 1 else None,
-            fills=fill_rows if i == 0 else None)
+        if not fill_rows:
+            return ExecResult(status="noop", order_id=order_id, state=row["state"],
+                              reason=f"already {row['state']} (venue reports {vstatus})")
+        # Same state, more fills: the size still has to land (and the stop follow it).
+        await om.apply_fills(pool, order_id, fills=fill_rows,
+                             drop_fabricated_for=row["cloid"], reason=reason,
+                             payload={"venue_status": vstatus})
+    else:
+        for i, step in enumerate(steps):
+            await om.transition(
+                pool, order_id, step, reason=reason,
+                payload={"venue_status": vstatus, "fills": len(fill_rows)},
+                sets={"venue_oid": oid} if oid and i == len(steps) - 1 else None,
+                fills=fill_rows if i == 0 else None,
+                drop_fabricated_for=row["cloid"] if fill_rows and i == 0 else None)
 
     final = await pool.fetchrow(
         "SELECT state, filled_size, avg_fill_price FROM orders WHERE id=$1", order_id)
@@ -476,8 +496,20 @@ async def _settle(pool: asyncpg.Pool, venue: Venue, intent: OrderIntent, order_i
                           reason=ack.reject_reason)
 
     to_state, state_reason = om.next_state_for_ack(ack, tif=tif, size=size)
+    # The venue's own per-fill ids are the record of what traded. Writing the ack's
+    # aggregate ON TOP of them is what double-counts a partial fill, so the fills are
+    # read first and the ack aggregate is recorded only when the venue reports no
+    # fill detail for this cloid (paper, or a venue that has not indexed the order).
+    fill_rows = _fill_rows(await _venue_fills(venue, cloid), cloid, network,
+                           intent.symbol, intent.side.value)
     fill = None
-    if ack.filled_size and ack.filled_size > 0:
+    if fill_rows:
+        venue_total = sum((f["size"] for f in fill_rows), Decimal(0))
+        if size > 0 and venue_total >= size:
+            to_state, state_reason = "filled", state_reason or "venue_fills_complete"
+        else:
+            to_state, state_reason = "partially_filled", state_reason
+    elif ack.filled_size and ack.filled_size > 0:
         # A filled ack with no avg_price still fills: price it off the ack, else the
         # price we sent. Dropping the fill would make the gate read flat exposure.
         fill_px = Decimal(ack.avg_price) if ack.avg_price is not None else px
@@ -494,8 +526,8 @@ async def _settle(pool: asyncpg.Pool, venue: Venue, intent: OrderIntent, order_i
     row = await om.transition(pool, order_id, to_state, reason=state_reason or "venue_ack",
                               payload={"venue_oid": ack.venue_oid,
                                        "filled": str(ack.filled_size),
-                                       "resting": ack.resting},
-                              sets=sets, fill=fill)
+                                       "fills": len(fill_rows), "resting": ack.resting},
+                              sets=sets, fill=fill, fills=fill_rows)
 
     if latency_ms is not None and mark_ts is not None:
         async with pool.acquire() as conn:
