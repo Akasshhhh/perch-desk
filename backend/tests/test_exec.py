@@ -1053,6 +1053,91 @@ async def test_reconcile_is_read_only_by_default(monkeypatch):
     assert "READ_ONLY = True" in src
 
 
+# --- reconciliation covers POSITIONS, not just open orders -------------------
+
+
+class PosVenue(FakeVenue):
+    """A fake venue with a position ledger; which side is a diff is the test."""
+
+    def __init__(self, positions: list[dict] | None = None, **kw):
+        super().__init__(**kw)
+        self._positions = positions or []
+
+    async def positions(self) -> list[dict]:
+        return list(self._positions)
+
+
+async def test_reconcile_reports_position_diffs_not_just_orders(pool):
+    """The live gap: every order matched, a local dust position survived unseen."""
+    await pool.execute(
+        "INSERT INTO positions (network, symbol, size, entry_price) "
+        "VALUES ('testnet','BTC',0.00001,47235)")
+    out = await rec.reconcile(pool, "testnet", venue=PosVenue())   # venue flat
+    diffs = out["diffs"]
+    assert [d["symbol"] for d in diffs["local_position_only"]] == ["BTC"]
+    assert Decimal(diffs["local_position_only"][0]["local_size"]) == Decimal("0.00001")
+    assert diffs["position_mismatch"] == [] and diffs["venue_position_only"] == []
+    row = await pool.fetchrow("SELECT diffs FROM reconciliations")
+    assert json.loads(row["diffs"])["local_position_only"][0]["symbol"] == "BTC"
+
+    # a matching size is clean
+    out = await rec.reconcile(pool, "testnet",
+                              venue=PosVenue([{"symbol": "BTC", "size": "0.00001"}]))
+    assert out["diffs"]["position_mismatch"] == [] and \
+        out["diffs"]["local_position_only"] == [] and \
+        out["diffs"]["venue_position_only"] == []
+
+    # differing sizes are a mismatch; a venue symbol local never had is venue-only
+    out = await rec.reconcile(pool, "testnet", venue=PosVenue([
+        {"symbol": "BTC", "size": "0.5"},
+        {"symbol": "ETH", "size": "-1.5", "entry_price": "2000"}]))
+    assert [(d["symbol"], d["venue_size"]) for d in out["diffs"]["position_mismatch"]] == \
+        [("BTC", "0.5")]
+    assert [d["symbol"] for d in out["diffs"]["venue_position_only"]] == ["ETH"]
+
+
+async def test_reconcile_position_diffs_ignore_zero_rows_on_both_sides(pool):
+    await pool.execute(
+        "INSERT INTO positions (network, symbol, size) VALUES ('testnet','BTC',0)")
+    out = await rec.reconcile(pool, "testnet",
+                              venue=PosVenue([{"symbol": "BTC", "size": "0"}]))
+    d = out["diffs"]
+    assert d["position_mismatch"] + d["local_position_only"] + d["venue_position_only"] == []
+
+
+async def test_adopt_positions_sets_local_to_the_venue_and_audits(pool):
+    """Local dust the venue never held -> adopted to 0, audited; a venue-only
+    position lands in a new local row; no order is ever placed or cancelled."""
+    await pool.execute(
+        "INSERT INTO positions (network, symbol, size, entry_price) "
+        "VALUES ('testnet','BTC',0.00001,47235)")
+    venue = PosVenue([{"symbol": "ETH", "size": "2.5", "entry_price": "2000"}])
+    out = await rec.resolve_positions(pool, "testnet", reason="venue_dust", venue=venue)
+    assert out["changed"] == 2
+    pos = {r["symbol"]: r for r in await pool.fetch(
+        "SELECT symbol, size, entry_price FROM positions WHERE network='testnet'")}
+    assert Decimal(pos["BTC"]["size"]) == 0 and pos["BTC"]["entry_price"] is None
+    assert Decimal(pos["ETH"]["size"]) == Decimal("2.5")
+    assert Decimal(pos["ETH"]["entry_price"]) == 2000
+
+    audits = await pool.fetch(
+        "SELECT actor, network, payload FROM audit_log WHERE action='positions_adopted'")
+    assert len(audits) == 1
+    payload = json.loads(audits[0]["payload"])
+    assert payload["reason"] == "venue_dust"
+    before = {a["symbol"]: a["before"] for a in payload["adopted"]}
+    assert Decimal(before["BTC"]["size"]) == Decimal("0.00001")
+    assert venue.submits == [] and venue.cancelled == []   # adoption never touches orders
+
+    # a second reconcile is clean, and the reason is mandatory
+    assert (await rec.reconcile(pool, "testnet", venue=venue))["diffs"][
+        "position_mismatch"] == []
+    with pytest.raises(ValueError):
+        await rec.resolve_positions(pool, "testnet", reason="", venue=venue)
+    with pytest.raises(ValueError):
+        await rec.resolve_positions(pool, "paper", reason="nope")
+
+
 # --- operator API surface (no venue, no network) ---------------------------
 
 
