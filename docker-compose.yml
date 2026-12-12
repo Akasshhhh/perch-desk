@@ -27,6 +27,9 @@ services:
       VENUE: hyperliquid
       NETWORK: ${NETWORK:-paper}
       MODEL_PROFILE: ${MODEL_PROFILE:-free}
+      # Demo defaults so `docker compose up` can sign in with no .env. Change both.
+      OPERATOR_PASSWORD: ${OPERATOR_PASSWORD:-change-me}
+      APP_SECRET: ${APP_SECRET:-change-me}
     ports:
       - "8000:8000"
     depends_on:
@@ -36,7 +39,10 @@ services:
   web:
     build: ./frontend
     environment:
-      NEXT_PUBLIC_API_URL: http://localhost:8000
+      # Server-side only: the browser never calls FastAPI directly.
+      API_BASE_URL: http://api:8000
+      OPERATOR_PASSWORD: ${OPERATOR_PASSWORD:-change-me}
+      APP_SECRET: ${APP_SECRET:-change-me}
     ports:
       - "3000:3000"
     depends_on:

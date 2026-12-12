@@ -29,3 +29,6 @@ pgdata/
 
 # macOS
 .DS_Store
+
+# --- next/ts build cache ---
+*.tsbuildinfo
