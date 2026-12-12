@@ -281,7 +281,7 @@ Auth: one operator session; all writes require it. Agent/chat tokens cannot call
 | GET | `/api/state` | network, model profile, kill switch, mainnet locked |
 | GET | `/api/data-health` | gaps, stale channels per symbol |
 | GET | `/api/market/{symbol}` | latest candles/funding/OI/mark/book with `as_of` |
-| POST | `/api/runs` | start run `{symbol, as_of?, model_profile?}` |
+| POST | `/api/runs` | start run `{symbol, as_of?, model_profile?}` → 202 `{run_id, status}`; a future `as_of` is 422; operator header |
 | GET | `/api/runs` | list runs (paged) |
 | GET | `/api/runs/{id}` | run + agent outputs + intent + verdict |
 | GET | `/api/runs/{id}/stream` | SSE: `stage`, `agent_delta`, `agent_done`, `intent`, `verdict`, `done`, `error` |
@@ -289,6 +289,8 @@ Auth: one operator session; all writes require it. Agent/chat tokens cannot call
 | GET | `/api/desk` | equity, positions, open orders, fills |
 | GET | `/api/history` | runs, decisions, orders, audit, cost, latency percentiles |
 | GET | `/api/audit` | append-only audit trail (paged, read-only) |
+| GET | `/api/approvals` | pending tickets (`?status=`), each with `run_id` so the UI can link to its run |
+| GET | `/api/operator/verify` | credential probe for the web login; 401 wrong, 503 no password configured |
 | POST | `/api/kill-switch` | `{engage: bool, flatten?: bool, reason}` — operator or chat/kill CLI |
 | POST | `/api/network` | operator-only switch `{network}`; mainnet requires a live unlock + a configured key |
 | POST | `/api/mainnet/unlock` | operator-only `{confirm: "UNLOCK MAINNET"}` — writes a TTL window |
@@ -322,3 +324,28 @@ Required env (see `.env.example`): `DATABASE_URL`, `VENUE=hyperliquid`, `NETWORK
 ## Ports
 
 FastAPI `8000`, Next.js `3000`, PostgreSQL `5432`. Docker Compose service names: `db`, `api`, `web`.
+
+## UI route handlers (Next.js — `frontend/app/api/`)
+
+These are **not** FastAPI routes. They exist so the browser never talks to the
+API and never holds the operator password: reads are proxied by server
+components, writes go through one allow-listed handler that adds
+`x-operator-password` server-side. The session cookie is an HMAC of the password
+(httpOnly, sameSite=lax), never the password.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/api/session` | `{password}` → verify against `GET /api/operator/verify`, set cookie |
+| DELETE | `/api/session` | clear the session cookie |
+| GET | `/api/state` | read proxy for the persistent bar (kill switch poll) |
+| GET | `/api/stream/{run_id}` | SSE relay of `GET /api/runs/{id}/stream` |
+| POST | `/api/actions/kill-switch` | → `POST /api/kill-switch` |
+| POST | `/api/actions/runs` | → `POST /api/runs` |
+| POST | `/api/actions/network` | → `POST /api/network` |
+| POST | `/api/actions/mainnet/unlock` | → `POST /api/mainnet/unlock` |
+| POST | `/api/actions/mainnet/lock` | → `POST /api/mainnet/lock` |
+| POST | `/api/actions/approvals/{intent_id}` | → `POST /api/approvals/{intent_id}/decide` |
+
+Auth: cookie required; a missing/failed cookie is 401 and no upstream call is
+made. `middleware.ts` redirects page loads without a cookie to `/login`
+(presence check only — the HMAC is verified in the handlers).

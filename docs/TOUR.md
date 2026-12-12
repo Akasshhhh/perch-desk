@@ -197,3 +197,38 @@ Every important function in the project, with its purpose. **Each slice appends 
 3. Kill switch with `--apply` → the resting stop flips to `cancelled`; a re-run's intent is rejected at the gate.
 4. Mainnet locked: `POST /api/network {"network":"mainnet"}` without a password → 401/423; the gate rejects `network_locked` with zero mainnet keys.
 5. Double click approve / two executors: one order row, one `approval_claimed` audit entry, the loser is a `noop`.
+
+## C5 — Web app (Next.js App Router, `frontend/`)
+
+### Server plumbing
+- `apiGet` — `frontend/lib/backend.ts:16` — the **only** way the UI reads FastAPI: server-side `fetch`, `no-store`, 5s timeout, returns `{ok}|{error}` so every page has an error state instead of a crash. No CORS, no browser→API path.
+- `sessionToken` / `isSession` — `frontend/lib/session.ts:19,28` — login cookie is `HMAC(APP_SECRET, "c5-session:"+OPERATOR_PASSWORD)`, compared with `timingSafeEqual`; the password itself never leaves the server.
+- `writeProxy` — `frontend/lib/route.ts:8` — verifies the cookie, adds `x-operator-password`, forwards one POST. The browser cannot set that header.
+- `POST /api/session` — `frontend/app/api/session/route.ts:9` — checks the password against `GET /api/operator/verify`, then sets an httpOnly, sameSite=lax cookie; `DELETE` signs out.
+- `app/api/actions/[...path]/route.ts` — the allow-list (`kill-switch`, `runs`, `network`, `mainnet/unlock`, `mainnet/lock`, `approvals/<id>`). Anything else is 404, so no arbitrary proxy exists.
+- `app/api/stream/[id]/route.ts` — SSE relay: pipes the backend body to `EventSource` (which cannot send the operator header).
+- `middleware.ts` — page gate: no cookie → `/login`. Presence only (edge has no node crypto); handlers verify.
+
+### Screens
+- `SystemBar` — `frontend/components/SystemBar.tsx:7` — persistent network / model profile / kill switch / mainnet-lock bar. Mainnet renders a red `role="alert"` banner with the words "MAINNET — REAL FUNDS": never colour alone.
+- `KillSwitch` — `frontend/components/KillSwitch.tsx:12` — engage/re-arm with a required, audited reason; refreshes from `/api/state` every 15s and shows the last-known state + UTC timestamp, so it stays usable when the run stream is down.
+- `RunStream` — `frontend/components/RunStream.tsx:43` — opens `/api/stream/<id>`, appends `stage/agent_delta/agent_done/intent/verdict/done/error`; closes on terminal; malformed frames are ignored; header shows stream state (connecting/live/closed/error).
+- `ApprovalTicket` — `frontend/components/ApprovalTicket.tsx:21` — intent, evidence, **one row per gate check** (observed/limit/reason verbatim), approve/reject/edit-size. Edit posts the new notional; the backend re-gates into a NEW pending ticket.
+- `OperatorControls` — `frontend/components/OperatorControls.tsx:10` — network switch, mainnet unlock (requires typing `UNLOCK MAINNET`), lock now. Mainnet switch is blocked while locked, in the UI and in the API.
+- `RunLauncher` — `frontend/components/RunLauncher.tsx:8` — start a run, redirect to its live view.
+- Pages — `app/runs`, `app/runs/[id]`, `app/desk`, `app/history` — each is a server component with loading/empty/error paths; `app/desk` also lists pending tickets linking back to their run.
+- `Histogram` — `frontend/components/Histogram.tsx:5` — plain CSS bars; p50/p95 labelled from `GET /api/history`.
+- `bits.tsx` — `SidePill` / `PnL` / `StatusBadge` / `Stale` — side and PnL always carry a word and a sign, so colour is never the only signal; `Stale` labels old data with its age.
+
+### Backend C5 read surfaces (additive)
+- `GET /api/state` — `backend/app/api_c5.py:60` — network, model profile, kill switch, mainnet lock, whether the operator surface exists. Never 500s.
+- `POST /api/runs` — `backend/app/api_c5.py:102` — 202 + run id, pipeline in a background task. Pre-creates the row (`queued`) and passes `run_id` into `run_one`, so exactly one `runs` row exists. Future `as_of` → 422 (no pricing ahead).
+- `GET /api/runs/{id}/stream` — `backend/app/api_c5.py:190` — DB-polling SSE: replays a finished run from `agent_outputs`/`gate_verdicts`, then `done` and close. Survives restarts, no pipeline change.
+- `GET /api/desk`, `GET /api/history`, `GET /api/approvals` — the desk and history reads, plus pending tickets for the desk list.
+
+### Demo cues
+1. `docker compose up` on paper + free, log in, start a run → watch stages appear live, end in `no_trade` or an intent.
+2. Open the ticket: every gate check on its own line; edit the size to $999,999 → the gate rejects and no order exists.
+3. Engage the kill switch with a reason → status flips everywhere; a run's intent is rejected `kill_switch`.
+4. Desk → unlock mainnet requires the typed phrase; switching to mainnet is refused while locked; the banner is unmissable.
+5. History: cost per run, latency p50/p95 histogram, and the append-only audit trail (kill switch, approvals, network switch, unlock).

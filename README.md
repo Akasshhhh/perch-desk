@@ -1,0 +1,119 @@
+# Multi-agent perp DEX trading desk
+
+Python/FastAPI + LangGraph + Hyperliquid + PostgreSQL + Next.js. Three analyst
+agents debate a perp trade, a deterministic risk gate has the final word, and
+nothing reaches a venue without an operator approval ticket.
+
+- **Paper by default.** `NETWORK=paper`, free model profile, no venue keys.
+- **The gate is plain code.** Zero LLM; the kill switch and every limit are
+  enforced in `backend/app/risk/`.
+- **Mainnet starts locked.** An operator unlock window (typed confirmation) is
+  the only way past it; agent and chat paths cannot reach those routes.
+
+## Run it in under 10 minutes
+
+```bash
+git clone <repo> && cd <repo>
+cp .env.example .env           # defaults are paper + free; no key needed
+docker compose up --build
+```
+
+Then open <http://localhost:3000> and sign in with the demo operator password
+`change-me` (`OPERATOR_PASSWORD` in `.env`). That password is the single operator
+credential: it is checked by the API, stored in the browser only as an httpOnly
+cookie holding an HMAC of it, and never appears in client JS or `NEXT_PUBLIC_*`.
+
+| Service | URL |
+| --- | --- |
+| web (Next.js) | <http://localhost:3000> |
+| api (FastAPI) | <http://localhost:8000/docs> |
+| postgres | `localhost:5432` (`desk/desk`) |
+
+A `free` run needs a model endpoint. The default is a local Ollama
+(`FREE_LLM_BASE_URL=http://localhost:11434/v1`, `FREE_LLM_MODEL=qwen2.5:7b`); run
+`ollama serve` and `ollama pull qwen2.5:7b`, or point `FREE_LLM_*` at any
+OpenAI-compatible endpoint. Without one, a run ends `failed` with the provider
+error shown on the run page — the rest of the desk still works.
+
+### Without Docker
+
+```bash
+# backend
+cd backend && python -m venv .venv && source .venv/bin/activate
+pip install -e '.[dev]'
+python -m app.market.backfill --days 30 --symbols BTC,ETH,SOL   # or: make backfill
+uvicorn app.api:app --port 8000
+
+# web (second terminal)
+cd frontend && npm install
+API_BASE_URL=http://localhost:8000 OPERATOR_PASSWORD=change-me APP_SECRET=change-me npm run dev
+```
+
+The web app reads `API_BASE_URL` (server-side, default `http://localhost:8000`),
+`OPERATOR_PASSWORD` and `APP_SECRET`. None of them are `NEXT_PUBLIC_*`.
+
+## Switching network and model profile
+
+| What | How |
+| --- | --- |
+| Network | Desk page → *Operator controls* → switch `paper` / `testnet` / `mainnet`. The API enforces it; mainnet requires an unlock window first. |
+| Model profile | Runs page → *Model profile* (`free` / `paid`), or `MODEL_PROFILE` in `.env` for the default. Per-role overrides live in `config/models.yaml`. |
+| Kill switch | Persistent bar on every page (reason required, audited), or `make kill`. |
+
+Testnet/mainnet keys are separate and never loaded together:
+
+```
+HL_TESTNET_ACCOUNT_ADDRESS / HL_TESTNET_API_WALLET_KEY
+HL_MAINNET_ACCOUNT_ADDRESS / HL_MAINNET_API_WALLET_KEY   # mainnet stays locked
+```
+
+`ACCOUNT_ADDRESS` is the **master** account; the key is the **agent** signer it
+authorizes. The venue builder fails closed if that identity is wrong.
+
+## Mainnet checklist
+
+1. `HL_MAINNET_*` set, `NETWORK=paper` or `testnet` at boot.
+2. Read the account first (`python -m app.exec.reconcile --network mainnet`).
+3. Unlock: *Desk → Operator controls → Unlock mainnet* (type `UNLOCK MAINNET`).
+   The window lasts `MAINNET_UNLOCK_TTL_MIN` (60 min) and is audited.
+4. Switch to mainnet, run one approval-mode trade, watch the ticket and fills.
+5. `Lock mainnet now` closes every window immediately.
+
+## Tests, evals, and the useful CLIs
+
+```bash
+make test                 # backend pytest + web Jest
+cd backend && pytest -q   # gate, state machine, rounding, idempotency, backfill, API
+cd frontend && npm test   # Jest + React Testing Library
+cd frontend && npm run build
+make eval                 # C6: free + paid eval suite (>=15 cases)
+make kill                 # engage the kill switch over HTTP
+make kill-hard            # engage + cancellation pass (venue write on testnet/mainnet)
+make reconcile            # restart reconciliation report, never overwrites
+```
+
+The backend suite skips DB tests cleanly when Postgres is not reachable; CI runs
+them against a service container.
+
+## What AI helped with, and where it was wrong
+
+Built with an agent team (architect / backend / UI-QA) under a shared
+`STATE.md` + `docs/CONTRACTS.md`. Two real, documented mistakes it made and we
+fixed: an over-confident "nested orderStatus" parser that read a real fill as
+`ack_unverified` (fixed with one `parse_order_status` normaliser and regression
+tests), and a cost table that billed a $0.002 run as $19 (fixed to real
+OpenRouter rates). Live testnet evidence and both corrections are in
+`docs/TEST-REPORT-2026-12-12.md`; the chop-score saturation is a known ceiling
+recorded in `STATE.md`.
+
+## Layout
+
+```
+backend/app/        FastAPI, LangGraph agents, deterministic gate, execution
+backend/tests/      pytest (contracts, gate, execution, pipeline)
+frontend/app/       Next.js App Router pages + route handlers (write proxy, SSE)
+frontend/components/  desk UI (ticket, kill switch, stream, histogram)
+config/             risk.<network>.yaml, models.yaml
+docs/               CONTRACTS.md (schemas/endpoints), TOUR.md, test report
+evals/              C6 eval suite
+```
