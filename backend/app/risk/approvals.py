@@ -100,6 +100,11 @@ async def claim(pool: asyncpg.Pool, intent_id: UUID, run_id: UUID, *,
                 actor_type: str = "system") -> dict | None:
     """Atomically take ownership of this intent's one execution slot.
 
+    Approval mode: the ticket must already be `approved` by an operator (the
+    executor never approves its own ticket); the claim is one conditional UPDATE
+    on `claimed_at` so exactly one caller wins. Auto mode: the row is created and
+    claimed in the same statement (ON CONFLICT DO NOTHING).
+
     Returns the claimed ticket row, or None if another caller already won.
     """
     async with pool.acquire() as conn:
@@ -107,16 +112,15 @@ async def claim(pool: asyncpg.Pool, intent_id: UUID, run_id: UUID, *,
             if mode == GateMode.AUTO:
                 row = await conn.fetchrow(
                     """INSERT INTO approvals (intent_id, run_id, status, decided_by,
-                                              decided_at)
-                       VALUES ($1,$2,'approved',$3,now())
+                                              decided_at, claimed_at)
+                       VALUES ($1,$2,'approved',$3,now(),now())
                        ON CONFLICT (intent_id) DO NOTHING RETURNING *""",
                     intent_id, run_id, actor)
             else:
                 row = await conn.fetchrow(
-                    """UPDATE approvals SET status='approved', decided_by=$2,
-                              decided_at=now()
-                        WHERE intent_id=$1 AND status='pending' RETURNING *""",
-                    intent_id, actor)
+                    """UPDATE approvals SET claimed_at=now()
+                        WHERE intent_id=$1 AND status='approved' AND claimed_at IS NULL
+                        RETURNING *""", intent_id)
             if row is None:
                 return None
             await audit(conn, actor=actor, actor_type=actor_type,
@@ -124,6 +128,10 @@ async def claim(pool: asyncpg.Pool, intent_id: UUID, run_id: UUID, *,
                         run_id=run_id, payload={"intent_id": str(intent_id),
                                                 "mode": mode.value})
             return _row(row)
+
+
+async def ticket_status(pool: asyncpg.Pool, intent_id: UUID) -> str | None:
+    return await pool.fetchval("SELECT status FROM approvals WHERE intent_id=$1", intent_id)
 
 
 async def decide(pool: asyncpg.Pool, intent_id: UUID, *, action: str,

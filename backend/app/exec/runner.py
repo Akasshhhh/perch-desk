@@ -25,7 +25,7 @@ from uuid import UUID
 import asyncpg
 
 from app.config import settings
-from app.contracts import OrderIntent
+from app.contracts import GateMode, OrderIntent
 from app.exec import orders as om
 from app.exec.hyperliquid import RoundError, check_min_notional
 from app.exec.hyperliquid import round_price as _rp
@@ -106,6 +106,14 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
     network = settings.network
     run_id = await find_run_for_intent(pool, intent_id)
     mode = load_limits(network).mode
+
+    # Approval mode: an operator must have approved the ticket. The executor never
+    # approves its own ticket; it only CLAIMS an already-approved one.
+    if mode == GateMode.APPROVAL:
+        status = await approvals.ticket_status(pool, intent_id)
+        if status != "approved":
+            return await _refuse(pool, intent_id, run_id, network=network,
+                                 reason=f"ticket_not_approved: ticket is {status or 'missing'}")
 
     claimed = await approvals.claim(pool, intent_id, run_id, mode=mode, actor=actor)
     if claimed is None:
