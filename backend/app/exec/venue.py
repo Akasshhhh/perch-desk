@@ -59,6 +59,11 @@ class Venue(Protocol):
     """The only surface the executor and reconciler use."""
 
     network: str
+    # True when the venue has an independent ledger the executor can ask, so a fill
+    # ack is a CLAIM that must be verified before a fill/position is written (live: a
+    # testnet IOC acked filled and the venue later knew no such oid and no fills).
+    # Paper's ack IS its fill — there is nothing to ask, nothing to contradict.
+    verify_ack: bool
 
     async def sz_decimals(self, symbol: str) -> int: ...
     async def submit(self, order: VenueOrder) -> VenueAck: ...
@@ -79,6 +84,7 @@ class PaperVenue:
     from the gate verdict — the ONLY price this venue ever sees (no look-ahead)."""
 
     network = "paper"
+    verify_ack = False   # the paper ack is the fill; no external ledger to contradict it
 
     def __init__(self, marks: dict[str, tuple[Decimal, datetime]] | None = None,
                  *, fee_bps: str | None = None, slippage_bps: str | None = None,
@@ -190,6 +196,8 @@ def load_credentials(network: str) -> Credentials:
 class HyperliquidVenue:
     """SDK-backed venue. `read_only` refuses every write — mainnet stays read-only
     until an operator unlock row exists (checked by the caller)."""
+
+    verify_ack = True   # a fill ack is verified against `/info` before it is recorded
 
     def __init__(self, creds: Credentials, *, read_only: bool = True,
                  info=None, exchange=None):

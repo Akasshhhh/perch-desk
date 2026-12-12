@@ -18,7 +18,10 @@ Order of operations (each one refuses rather than guesses):
    send: an engage that lands mid-flight rejects the row, never sends it;
 9. place the protective stop sized to what actually filled, as a venue-resident
    reduce-only trigger order (a pending stop if nothing filled yet);
-10. record latency from the gate's market-data timestamp to the venue ack.
+10. record latency from the gate's market-data timestamp to the venue ack;
+11. a fill ack is a CLAIM: a venue that does not know the order (and has no fills
+    for its cloid) leaves the row non-terminal with an `ack_unverified` record and
+    no fill or position written — the live phantom long this guards against.
 
 A timeout is never a resubmit: the order is looked up by cloid AND its fills first
 (B5), and only a venue that ANSWERS "no such order, no fills" lets the row expire —
@@ -542,6 +545,30 @@ async def ingest_order(pool: asyncpg.Pool, order_id: UUID, *, venue: Venue,
     return result
 
 
+async def _ack_unverified(venue: Venue, cloid: str) -> dict | None:
+    """The venue's answer when it does not know the order a fill ack claims.
+
+    Only a venue with an independent ledger is asked (`verify_ack`): paper's ack IS
+    the fill. `fills_by_cloid` has already answered "no fills for this cloid" before
+    this runs, so an absent/unknown `orderStatus` is the contradiction — the venue
+    has neither the order nor a fill for it, and the ack's size never existed.
+
+    Returns None when the venue knows the order (the ack aggregate may then stand in
+    as the record, as before), else a dict describing what the venue answered.
+    """
+    if not venue.verify_ack:
+        return None
+    try:
+        status = await venue.order_status_by_cloid(cloid)
+    except Exception as e:  # noqa: BLE001 — "couldn't ask" is not "it never filled"
+        log.exception("ack verification failed for %s", cloid)
+        return {"order_status_error": type(e).__name__}
+    order = ((status or {}).get("order") or {}) if isinstance(status, dict) else {}
+    if order.get("oid") is not None:
+        return None       # the order exists: the ack aggregate stands in below
+    return {"order_status": status}
+
+
 async def _settle(pool: asyncpg.Pool, venue: Venue, intent: OrderIntent, order_id: UUID,
                   cloid: str, ack: VenueAck, size: Decimal, tif: str, network: str,
                   run_id: UUID, intent_id: UUID, mark_ts, ref: Decimal,
@@ -574,6 +601,33 @@ async def _settle(pool: asyncpg.Pool, venue: Venue, intent: OrderIntent, order_i
         else:
             to_state, state_reason = "partially_filled", state_reason
     elif ack.filled_size and ack.filled_size > 0:
+        # A fill ack is a CLAIM. Verified against the venue before anything is
+        # written: an order the venue does not know (and has no fills for) is not a
+        # fill, and recording it leaves the gate sizing against a phantom position.
+        answered = await _ack_unverified(venue, cloid)
+        if answered is not None:
+            cur_state = await pool.fetchval("SELECT state FROM orders WHERE id=$1", order_id)
+            detail = {"cloid": cloid,
+                      "ack": {"filled": str(ack.filled_size),
+                              "avg_price": str(ack.avg_price) if ack.avg_price is not None
+                              else None,
+                              "venue_oid": ack.venue_oid, "fee_usd": str(ack.fee_usd),
+                              "resting": ack.resting},
+                      "venue": answered}
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    """INSERT INTO order_events (order_id, from_state, to_state, reason,
+                                                 payload)
+                       VALUES ($1,$2,$2,'ack_unverified',$3)""",
+                    order_id, cur_state, json.dumps(detail, default=str))
+                await audit(conn, actor="executor", actor_type="system",
+                            action="exec_unverified", network=network, run_id=run_id,
+                            order_id=order_id,
+                            payload={"intent_id": str(intent_id), **detail})
+            return ExecResult(status="deferred", order_id=order_id, state=cur_state,
+                              reason=f"venue does not confirm the fill ack for cloid "
+                                     f"{cloid} ({answered}); no fill written, no position "
+                                     f"moved, row left {cur_state} for a retry/reconcile")
         # A filled ack with no avg_price still fills: price it off the ack, else the
         # price we sent. Dropping the fill would make the gate read flat exposure.
         fill_px = Decimal(ack.avg_price) if ack.avg_price is not None else px
