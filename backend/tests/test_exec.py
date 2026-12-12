@@ -92,9 +92,13 @@ class FakeVenue:
                  open_orders: list | None = None, fill_size: Decimal | None = None,
                  venue_status: str | None = None, venue_fills: list | None = None,
                  cancel_ok: bool = True, no_price: bool = False,
-                 lookup_fails: bool = False, submit_error: BaseException | None = None):
+                 lookup_fails: bool = False, submit_error: BaseException | None = None,
+                 verify_ack: bool = False):
         self.sz = sz_decimals
         self.ack = ack
+        # A venue with an independent ledger verifies a fill ack against `/info`
+        # before the executor records anything (HyperliquidVenue sets this).
+        self.verify_ack = verify_ack
         # An exception no code path anticipated (the live AttributeError on a str
         # cloid). It must still be recovered, not escape and strand the row.
         self.submit_error = submit_error
@@ -1544,3 +1548,224 @@ async def test_unexpected_submit_exception_defers_and_never_terminalises(pool):
     assert await pool.fetchval(
         "SELECT count(*) FROM audit_log WHERE action='exec_expired'") == 0
     assert fake.submits == []                           # the venue got no order
+
+
+# --- live defects: the wire numerics, reduce-only, and the lying ack ---------
+
+
+def test_sdk_wire_accepts_every_numeric_we_hand_it():
+    """Live bug: `triggerPx` reached the SDK as a `str` and `float_to_wire` does
+    `f"{x:.8f}"` -> `ValueError: Unknown format code 'f' for object of type 'str'`,
+    so the protective stop never reached the venue. Every numeric is a float now,
+    proven through the SDK's own wire path (not a mock of it)."""
+    from hyperliquid.utils.signing import order_request_to_order_wire
+
+    seen: dict = {}
+
+    class FakeExchange:
+        def order(self, **kw):
+            seen.clear()
+            seen.update(kw)
+            return {"status": "ok",
+                    "response": {"data": {"statuses": [{"resting": {"oid": 7}}]}}}
+
+    def wire_of(asset: int = 3) -> dict:
+        return order_request_to_order_wire(
+            {"coin": "BTC", "is_buy": seen["is_buy"], "sz": seen["sz"],
+             "limit_px": seen["limit_px"], "order_type": seen["order_type"],
+             "reduce_only": seen["reduce_only"], "cloid": seen["cloid"]}, asset=asset)
+
+    cloid = "0x" + "ab" * 16
+    ex = FakeExchange()
+    hl.place_order(ex, symbol="BTC", is_buy=False, size=Decimal("0.00103"),
+                   limit_price=Decimal("47654.6"), trigger_price=Decimal("47000.5"),
+                   reduce_only=True, cloid=cloid)
+    trigger = seen["order_type"]["trigger"]
+    assert not isinstance(trigger["triggerPx"], str)          # the exact bug
+    assert isinstance(trigger["triggerPx"], float)
+    assert isinstance(seen["sz"], float) and isinstance(seen["limit_px"], float)
+
+    wire = wire_of()                                          # raises if any str is back
+    assert wire["t"]["trigger"]["triggerPx"] == "47000.5"      # a real, formatted price
+    assert wire["t"]["trigger"]["isMarket"] is True and wire["t"]["trigger"]["tpsl"] == "sl"
+    assert wire["p"] == "47654.6" and wire["s"] == "0.00103"
+    assert wire["r"] is True and wire["b"] is False and wire["a"] == 3
+
+    # the plain limit branch the market IOC entries take
+    hl.place_order(FakeExchange(), symbol="BTC", is_buy=True, size=Decimal("0.0105"),
+                   limit_price=Decimal("47654.6"), tif="Ioc", cloid=cloid)
+    wire = wire_of()
+    assert wire["t"] == {"limit": {"tif": "Ioc"}} and wire["s"] == "0.0105"
+    # the bug class itself: a str in a numeric field IS a ValueError, not a retry
+    with pytest.raises(ValueError):
+        order_request_to_order_wire(
+            {"coin": "BTC", "is_buy": True, "sz": 1.0, "limit_px": "47000.5",
+             "order_type": {"limit": {"tif": "Gtc"}}, "reduce_only": False,
+             "cloid": None}, asset=3)
+
+
+async def test_reduce_only_reaches_the_venue_bound_order(pool):
+    """Live bug: `_venue_order` dropped `reduce_only`, so a close would reach the
+    venue as an ordinary order that can open (and flip) a position while the row
+    said True."""
+    at = await seed_market(pool)
+    await pool.execute(
+        "INSERT INTO positions (network, symbol, size, entry_price) VALUES ($1,'BTC',5,100)",
+        NET)                                                 # an open long to reduce
+    run_id = await insert_run(pool, as_of=at, symbol="BTC", network=NET,
+                              model_profile="test")
+    intent = mk_intent(run_id=run_id, as_of=at, notional_usd=Decimal("500"),
+                       side="sell", reduce_only=True)
+    await insert_agent_output(pool, run_id, role="trader", stage="intent", model="test",
+                              content=intent.model_dump(), usage=Usage())
+    await insert_decision(pool, run_id, intent_id=intent.intent_id, approved=True,
+                          action="approve", final_notional=Decimal("500"),
+                          reasons=["test decision"])
+    verdict = await gate(pool, intent)
+    assert verdict.verdict == "pass", [c.reason for c in verdict.checks if not c.ok]
+    await approvals.create_pending(pool, verdict)
+    await approvals.decide(pool, intent.intent_id, action="approve")
+
+    reducing = FakeVenue()
+    res = await execute_approved(pool, intent.intent_id, venue=reducing)
+    assert res.status == "executed"
+    assert reducing.submits[0].reduce_only is True            # the venue saw a reduce
+    assert await pool.fetchval("SELECT reduce_only FROM orders WHERE id=$1",
+                               res.order_id) is True            # and so does the row
+    assert await pool.fetchval("SELECT count(*) FROM orders WHERE order_role='stop'") == 0
+
+    # an opening entry carries False, not None
+    _rid, entry = await seed_run(pool, notional="500")
+    opening = FakeVenue()
+    await execute_approved(pool, entry.intent_id, venue=opening)
+    assert opening.submits[0].reduce_only is False
+
+
+async def test_a_fill_ack_the_venue_denies_is_never_written(pool):
+    """Live: a testnet IOC was acked filled (0.00103 @ 48039, oid 67013608828); 90s
+    later the venue answered `unknownOid`, zero fills, account value unchanged. That
+    ack must never become a fill or a position the gate sizes against."""
+    _run_id, intent = await seed_run(pool, with_ticket=False, notional="500")
+    await pool.execute(
+        "INSERT INTO approvals (intent_id, run_id, status) VALUES ($1,$2,'approved')",
+        intent.intent_id, intent.run_id)
+    fake = FakeVenue(verify_ack=True)          # ack filled; venue has no oid, no fills
+    res = await execute_approved(pool, intent.intent_id, venue=fake)
+
+    assert res.status == "deferred" and res.state == "submitted", res
+    order = await pool.fetchrow("SELECT state, filled_size FROM orders WHERE id=$1",
+                                res.order_id)
+    assert order["state"] == "submitted"                  # non-terminal, recoverable
+    assert Decimal(order["filled_size"]) == 0
+    assert await pool.fetchval("SELECT count(*) FROM fills") == 0
+    assert await pool.fetchval("SELECT count(*) FROM positions") == 0
+    assert await pool.fetchval("SELECT count(*) FROM latency_samples") == 0
+    assert await pool.fetchval(
+        "SELECT count(*) FROM order_events WHERE reason='ack_unverified'") == 1
+    audited = await pool.fetchrow(
+        """SELECT payload->'ack'->>'filled' AS claimed,
+                  payload->'venue'->>'order_status' AS answer
+             FROM audit_log WHERE action='exec_unverified'""")
+    assert audited is not None
+    assert Decimal(audited["claimed"]) == 5                # the claim, on record
+    assert audited["answer"] is None                      # the venue's contradiction
+    # nothing was armed: no position, so no protective stop either
+    assert await pool.fetchval("SELECT count(*) FROM orders WHERE order_role='stop'") == 0
+    # the attempt is not consumed: a retry reuses this cloid
+    assert await om.next_attempt(pool, intent.intent_id, "entry", NET) == 0
+
+
+async def test_a_fill_ack_the_venue_confirms_is_still_recorded(pool):
+    """The mirror case: the venue knows the order but has no per-fill detail yet, so
+    the ack aggregate stands in as before — the gate never reads flat exposure."""
+    _run_id, intent = await seed_run(pool, notional="500")
+    fake = FakeVenue(verify_ack=True, venue_has_order=True, venue_status="filled")
+    res = await execute_approved(pool, intent.intent_id, venue=fake)
+    assert res.status == "executed" and res.state == "filled"
+    assert await pool.fetchval("SELECT count(*) FROM fills WHERE order_id=$1",
+                               res.order_id) == 1
+    assert Decimal((await pool.fetchrow(
+        "SELECT size FROM positions WHERE network=$1 AND symbol='BTC'", NET))["size"]) == 5
+    assert await pool.fetchval("SELECT count(*) FROM audit_log "
+                               "WHERE action='exec_unverified'") == 0
+
+
+# --- the operator resolution path (explicit, audited, local only) -----------
+
+
+async def test_operator_resolution_expires_a_phantom_order_and_its_stuck_stop(pool):
+    """The live shape: a `filled` row whose only fill is the fabricated ack aggregate
+    (position = the phantom), plus a stuck stop row the venue never got."""
+    _run_id, intent = await seed_run(pool, notional="500")
+    res = await execute_approved(pool, intent.intent_id)          # paper: fills 5 @100
+    assert res.state == "filled" and res.stop_order_id is not None
+    assert Decimal((await pool.fetchrow(
+        "SELECT size FROM positions WHERE network=$1 AND symbol='BTC'", NET))["size"]) == 5
+
+    out = await rec.resolve_order(pool, res.order_id, state="expired",
+                                  reason="venue_unknown_after_ack")
+    assert out["from_state"] == "filled" and out["state"] == "expired"
+    assert Decimal(out["filled_size_before"]) == 5
+    assert Decimal(out["filled_size_after"]) == 0 and out["fills_remaining"] == 0
+    assert Decimal(out["position_after"]) == 0
+    order = await pool.fetchrow("SELECT state, filled_size FROM orders WHERE id=$1",
+                                res.order_id)
+    assert order["state"] == "expired" and Decimal(order["filled_size"]) == 0
+    assert Decimal((await pool.fetchrow(
+        "SELECT size FROM positions WHERE network=$1 AND symbol='BTC'", NET))["size"]) == 0
+    assert await pool.fetchval("SELECT count(*) FROM fills") == 0
+
+    ev = await pool.fetchrow(
+        "SELECT from_state, to_state, reason FROM order_events "
+        "WHERE order_id=$1 ORDER BY id DESC LIMIT 1", res.order_id)
+    assert (ev["from_state"], ev["to_state"], ev["reason"]) == (
+        "filled", "expired", "venue_unknown_after_ack")
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='order_resolved' AND order_id=$1",
+        res.order_id) == 1
+
+    # the stuck stop row (submitted, never acked) takes the same audited path
+    stuck = await rec.resolve_order(pool, res.stop_order_id, state="expired",
+                                    reason="venue_unknown_after_ack")
+    assert stuck["from_state"] == "acknowledged" and stuck["state"] == "expired"
+    assert stuck["fills_remaining"] == 0 and Decimal(stuck["position_after"]) == 0
+
+    # a terminal row is never re-resolved, and a silent resolution is refused
+    with pytest.raises(om.IllegalTransition):
+        await rec.resolve_order(pool, res.order_id, state="expired", reason="again")
+    with pytest.raises(ValueError):
+        await rec.resolve_order(pool, res.order_id, state="cancelled", reason="")
+    with pytest.raises(ValueError):
+        await rec.resolve_order(pool, res.order_id, state="filled", reason="nope")
+
+
+async def test_operator_resolution_keeps_venue_fills_and_never_flips_the_position(pool):
+    """Only fabricated `<cloid>:N` rows are removed (a venue tid is the record), and
+    the reversal is clamped to the position actually held."""
+    cloid = "0xphantom0000000000000000000000ff"
+    async with pool.acquire() as conn:
+        order_id = await conn.fetchval(
+            """INSERT INTO orders (intent_id, network, venue, symbol, side, order_type,
+                                   tif, size, price, cloid, state, order_role, filled_size)
+               VALUES (gen_random_uuid(),$1,'hyperliquid','BTC','buy','market','Gtc',
+                       3,100,$2,'filled','entry',3) RETURNING id""", NET, cloid)
+        await om.apply_fill(conn, order_id=order_id, network=NET, symbol="BTC",
+                            side="buy", price=Decimal("100"), size=Decimal("1"),
+                            fee_usd=Decimal(0), venue_fill_id="tid-keep")
+        await om.apply_fill(conn, order_id=order_id, network=NET, symbol="BTC",
+                            side="buy", price=Decimal("100"), size=Decimal("2"),
+                            fee_usd=Decimal(0), venue_fill_id=f"{cloid}:0")
+    # the position is smaller than the fabricated size: reversing it in full would
+    # open a short nobody holds
+    await pool.execute("UPDATE positions SET size=0.5 WHERE network=$1 AND symbol='BTC'",
+                       NET)
+
+    out = await rec.resolve_order(pool, order_id, state="expired",
+                                  reason="venue_unknown_after_ack")
+    assert out["fills_remaining"] == 1 and Decimal(out["filled_size_after"]) == 1
+    ids = [r["venue_fill_id"] for r in await pool.fetch(
+        "SELECT venue_fill_id FROM fills WHERE order_id=$1", order_id)]
+    assert ids == ["tid-keep"]                      # a venue tid is never deleted
+    pos = await pool.fetchrow("SELECT size FROM positions WHERE network=$1 AND symbol='BTC'",
+                              NET)
+    assert Decimal(pos["size"]) == 0                # clamped: 0.5 reversed, never -1.5
