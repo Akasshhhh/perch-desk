@@ -5,7 +5,7 @@
 
 ## Current Focus
 
-C4 **implementation** complete and independently reviewed (paper proven; read-only testnet proven). Live testnet round trip **blocked by a venue fault**: `/exchange` acks fills/rests/cancels that `/info` never reflects (balance unchanged). Next: **C5** thin web app while the venue issue is retried separately.
+C4 **implementation** complete and independently reviewed (paper proven; read-only testnet proven). The app-side bug behind the latest live deferral is **fixed and proven offline**: `/info orderStatus` arrives nested (`order.order`) and was read flat, losing oid/status, plus the executor never applied the intent's leverage (venue stayed 20x cross). Live testnet adoption is left to the operator. Next: **C5** thin web app.
 
 ## Next Command
 
@@ -23,6 +23,8 @@ C4 **implementation** complete and independently reviewed (paper proven; read-on
 - [x] **C2 agent pipeline** — verified offline: `pytest -q` **33 passed** (18 new), ruff clean; fake-provider BTC/ETH/SOL runs all `completed` with intent or no-trade, 14 `agent_outputs` per run with per-stage model/tokens/cost; chop score v1 persisted with components (BTC 100.0 = clamped: funding_z 1.18, 24h range 21.3%, 13 flips/7d); backdated run `--as-of 2026-12-04T12:00Z` correctly stamps runs + chop_scores; budget + repair/retry paths tested. **LIVE free+paid runs pending keys/Ollama — not claimed.**
 - [x] **C3 risk gate + kill switch** — verified: `pytest -q` **56 passed** (23 new), ruff clean; e2e fake run → intent → gate verdict pass 12/12 checks → approval `pending`; kill round trip with API **stopped**: engage → intent rejected `kill_switch: engaged for network paper`, no ticket → re-arm → next run passes; `UPDATE`/`DELETE` on `audit_log` raise (append-only trigger, re-proven live); mainnet config stricter on all 7 numeric keys + `locked: true`; operator `edit` to $999,999 re-gates → reject, ticket stays pending.
 - [x] **C4 execution (implementation)** — verified: `pytest -q` **123 passed**, ruff clean; two independent SubQ reviews (plan audit + code review) and two fix rounds; paper e2e: entry `filled` (gated notional 499.96 ≤ 500), reduce-only stop sized exactly to filled size, positions updated transactionally, latency sample, full `order_events` chain; atomic approval claim + one-live-entry DB index; re-gate immediately before submit; cloid idempotency + attempt rotation + deferred-vs-unknown recovery; single fill ledger (venue tids supersede the ack aggregate); kill cancel ingests fills first; operator password on kill/approve/network/unlock (503 when unset); mainnet refuses with zero keys; testnet read-only account 500 USDC, 0 orders, 0 positions; `docker build backend` succeeds. **No live venue order placed.**
+
+- Also fixed this session: the live `/info orderStatus` **nested shape** (`{"order":{"order":{...},"status":"filled"}}`) is now parsed by one `parse_order_status` normaliser used by `_venue_truth`, `_ack_unverified`, `fills_by_cloid` and `reconcile` — a real fill no longer reads as `ack_unverified`, and `fills_by_cloid` keeps the oid. And the executor now sets the venue's leverage from the intent (`update_leverage`, read from `user_state`, default 20 cross) inside the per-symbol lock before an opening order; reduce-only/stop never change it. Evidence: `pytest -q` **144 passed**, `ruff check .` clean, paper e2e green; regression tests cover nested filled (ack verified, fill written, position moved, latency sampled, stop placed), nested resting, `unknownOid`, legacy flat, and leverage set-vs-not.
 
 ## Requirements checklist
 
@@ -135,6 +137,7 @@ C4 **implementation** complete and independently reviewed (paper proven; read-on
 23. C4: kill pass places a protective reduce-only stop after cancelling — intentional; on testnet it is a real venue write only with `--apply`.
 24. **Testnet venue inconsistency (external blocker)**: `/exchange` returns real-shaped filled/resting/cancel acks, but `/info` reports `unknownOid`, zero fills, unchanged balance. Reproduced with the raw SDK bypassing app parsing, valid tick, no proxy/hosts override. Transfers do reflect; order handling does not. Re-attempt testnet evidence when the venue ledger is consistent or with a fresh account. Evidence: test-report addendum.
 25. C4 live fixes landed from the attempts: typed `Cloid`, float wire numerics (`triggerPx`), reduce-only forwarding, ack verification (`verify_ack`), operator `--resolve-order`. Testnet orders from failed attempts are terminal; local position 0.
+26. C4 orderStatus/leverage fix (this session): the nested-shape parser is proven offline against the reported live payload and the legacy flat shape; the leverage read assumes the venue default is **20 cross when a symbol is flat** (only a position carries a stored leverage). Residual risk: an operator-triggered live testnet run is the only end-to-end proof of the venue's real reply and the leverage effect; no live order was placed here.
 
 ## Decisions This Session
 
@@ -149,3 +152,4 @@ C4 **implementation** complete and independently reviewed (paper proven; read-on
 ## Files Touched This Session
 
 C3: `config/risk.{paper,testnet,mainnet}.yaml`, `backend/app/risk/{audit,limits,gate,kill,approvals}.py`, `backend/app/contracts.py` (+GateCheck/GateVerdict), `backend/app/schema.sql` (+gate_verdicts/audit_log/kill_switch/approvals/positions, append-only triggers), `backend/app/agents/{runner,run}.py` (gate after PM), `backend/app/api.py` (kill/approvals/audit routes), `backend/tests/test_risk.py`, `docs/TOUR.md`.
+C4 (this session): `backend/app/exec/hyperliquid.py` (`parse_order_status`, `user_leverage`, `update_leverage`), `backend/app/exec/runner.py` (`_venue_truth`, `_ack_unverified`, `_venue_order` leverage), `backend/app/exec/venue.py` (`VenueOrder.leverage`, submit leverage, `fills_by_cloid`), `backend/app/exec/reconcile.py`, `backend/tests/test_exec.py`.
