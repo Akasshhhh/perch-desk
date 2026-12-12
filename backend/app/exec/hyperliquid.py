@@ -185,8 +185,15 @@ def user_fills(info, address: str) -> list[dict]:
 
 
 def order_status_by_cloid(info, address: str, cloid: str) -> dict | None:
-    """A timeout retry asks the venue what happened to THIS cloid — never resubmits."""
-    res = info.post("/info", {"type": "orderStatus", "user": address, "oid": cloid})
+    """A timeout retry asks the venue what happened to THIS cloid — never resubmits.
+
+    `"dex": ""` names the default perp DEX explicitly: the installed SDK (0.24.1)
+    predates the upstream `dex` fix (hyperliquid-python-sdk issue #253), and without
+    it the venue answers `unknownOid` for orders that exist. Only the default perp
+    DEX is supported; a non-default DEX is out of scope.
+    """
+    res = info.post("/info", {"type": "orderStatus", "user": address, "oid": cloid,
+                              "dex": ""})
     if not isinstance(res, dict) or res.get("status") == "unknownOid":
         return None
     return res
