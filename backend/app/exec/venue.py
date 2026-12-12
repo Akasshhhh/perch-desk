@@ -40,6 +40,9 @@ class VenueOrder:
     reduce_only: bool = False
     cloid: str = ""
     trigger_price: Decimal | None = None
+    # Opening orders carry the intent's leverage; the venue sets it before the
+    # submit. None (stops, reduce-only, paper) means "leave the venue leverage".
+    leverage: Decimal | None = None
 
 
 @dataclass
@@ -286,6 +289,14 @@ class HyperliquidVenue:
         # Leverage (set once per asset) is account-wide: serialise per symbol so two
         # submissions cannot interleave a leverage change with an order.
         async with hl.symbol_lock(order.symbol):
+            if order.leverage is not None and not order.reduce_only:
+                current = await asyncio.to_thread(
+                    hl.user_leverage, self._info_client(),
+                    self._creds.account_address, order.symbol)
+                if int(order.leverage) != current:
+                    await asyncio.to_thread(
+                        hl.update_leverage, self._exchange_client(),
+                        int(order.leverage), order.symbol)
             res = await asyncio.to_thread(
                 hl.place_order, self._exchange_client(),
                 symbol=order.symbol, is_buy=order.side == "buy", size=order.size,

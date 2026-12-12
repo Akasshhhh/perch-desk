@@ -118,7 +118,9 @@ def _venue_order(intent: OrderIntent, sz: Decimal, cloid: str, price: Decimal, *
         network=settings.network, symbol=intent.symbol, side=intent.side.value,
         size=sz, price=price, order_type=intent.order_type.value,
         tif=tif or intent.time_in_force.value, reduce_only=reduce_only, cloid=cloid,
-        trigger_price=trigger)
+        trigger_price=trigger,
+        # A reduce-only order must never change account-wide leverage.
+        leverage=None if reduce_only else intent.leverage)
 
 
 async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,

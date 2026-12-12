@@ -184,6 +184,27 @@ def user_fills(info, address: str) -> list[dict]:
     return info.user_fills(address)
 
 
+def user_leverage(info, address: str, symbol: str) -> int:
+    """The venue's current leverage for `symbol`; the venue default (20) when flat.
+
+    Leverage is account-wide per asset, and the venue remembers it only on an open
+    position — a flat symbol reads back the default, which is why the caller must
+    set it before the opening order rather than trust a prior intent.
+    """
+    state = info.user_state(address)
+    for ap in state.get("assetPositions", []) or []:
+        p = ap.get("position") or {}
+        lev = p.get("leverage")
+        if p.get("coin") == symbol and isinstance(lev, dict) and lev.get("value"):
+            return int(lev["value"])
+    return 20
+
+
+def update_leverage(exchange, leverage: int, symbol: str, is_cross: bool = True) -> dict:
+    """Set account-wide leverage for one asset. The caller holds the per-symbol lock."""
+    return exchange.update_leverage(int(leverage), symbol, is_cross)
+
+
 def order_status_by_cloid(info, address: str, cloid: str) -> dict | None:
     """A timeout retry asks the venue what happened to THIS cloid — never resubmits.
 
@@ -227,5 +248,5 @@ __all__ = [
     "make_exchange", "make_info", "open_orders", "order_status_by_cloid",
     "parse_order_response", "parse_order_status", "place_order", "round_price",
     "round_size", "sdk_cloid", "signer_address", "symbol_lock", "sz_decimals_by_symbol",
-    "user_fills", "user_role", "user_state",
+    "update_leverage", "user_fills", "user_leverage", "user_role", "user_state",
 ]

@@ -1711,15 +1711,17 @@ async def test_reduce_only_reaches_the_venue_bound_order(pool):
     res = await execute_approved(pool, intent.intent_id, venue=reducing)
     assert res.status == "executed"
     assert reducing.submits[0].reduce_only is True            # the venue saw a reduce
+    assert reducing.submits[0].leverage is None               # a close never sets leverage
     assert await pool.fetchval("SELECT reduce_only FROM orders WHERE id=$1",
                                res.order_id) is True            # and so does the row
     assert await pool.fetchval("SELECT count(*) FROM orders WHERE order_role='stop'") == 0
 
-    # an opening entry carries False, not None
+    # an opening entry carries False, not None, and its leverage for the venue to set
     _rid, entry = await seed_run(pool, notional="500")
     opening = FakeVenue()
     await execute_approved(pool, entry.intent_id, venue=opening)
     assert opening.submits[0].reduce_only is False
+    assert opening.submits[0].leverage == entry.leverage
 
 
 async def test_a_fill_ack_the_venue_denies_is_never_written(pool):
@@ -2021,3 +2023,38 @@ async def test_nested_resting_status_still_reads_as_open(pool):
     out = await exec_runner.ingest_order(pool, res.order_id, venue=later)
     assert out.status == "noop" and "venue reports open" in out.reason
 
+
+# --- leverage: the venue was left at 20x while the intent said 1 ------------
+
+
+async def test_opening_order_sets_the_intent_leverage_and_a_reduce_never_does(
+        monkeypatch):
+    info = FakeInfo(MASTER_AND_AGENT)
+    creds = venue_mod.Credentials("testnet", MASTER, KEY, "https://x")
+    v = venue_mod.HyperliquidVenue(creds, read_only=False, info=info, exchange=object())
+    calls = []
+    monkeypatch.setattr(hl, "update_leverage",
+                        lambda _ex, lev, sym, is_cross=True: calls.append((lev, sym)))
+    monkeypatch.setattr(hl, "place_order", lambda *_a, **_k: {
+        "accepted": True, "oid": "1", "filled": "0", "avg_price": None,
+        "resting": True, "error": None})
+
+    def order(**over):
+        base = dict(network="testnet", symbol="BTC", side="buy", size=Decimal("1"),
+                    price=Decimal("100"), order_type="market")
+        base.update(over)
+        return VenueOrder(**base)
+
+    # opening, intent leverage 1, venue flat -> default 20 cross -> update to 1
+    await v.submit(order(leverage=Decimal("1")))
+    assert calls == [(1, "BTC")]
+
+    # reduce-only never touches leverage, even when it carries a value
+    await v.submit(order(reduce_only=True, leverage=Decimal("5")))
+    assert calls == [(1, "BTC")]
+
+    # the venue already at 1 -> no redundant update
+    info.user_state = lambda _addr: {"assetPositions": [
+        {"position": {"coin": "BTC", "leverage": {"type": "cross", "value": 1}}}]}
+    await v.submit(order(leverage=Decimal("1")))
+    assert calls == [(1, "BTC")]
