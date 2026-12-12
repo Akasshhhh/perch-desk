@@ -133,7 +133,8 @@ async def insert_order(conn: asyncpg.Connection, *, intent_id: UUID, run_id: UUI
 async def transition(pool: asyncpg.Pool, order_id: UUID, to_state: str, *,
                      reason: str | None = None, payload: dict | None = None,
                      sets: dict | None = None, fill: dict | None = None,
-                     fills: list[dict] | None = None) -> asyncpg.Record:
+                     fills: list[dict] | None = None,
+                     drop_fabricated_for: str | None = None) -> asyncpg.Record:
     """Conditional state move + event, one transaction. Raises IllegalTransition if
     the row is not in an allowed source state (including a lost race).
 
@@ -141,6 +142,11 @@ async def transition(pool: asyncpg.Pool, order_id: UUID, to_state: str, *,
     recorded and the position moved in the SAME transaction (B8): the gate can
     never read an exposure the fill did not produce. `fills` is the same thing for
     a batch recovered from the venue's fills feed (each one idempotent).
+
+    `drop_fabricated_for=<cloid>` removes the locally fabricated ack aggregate for
+    that cloid BEFORE the venue's own fills are applied: the venue's per-fill ids
+    are the record, and keeping both is the double count this parameter exists to
+    prevent.
     """
     froms = allowed_from(to_state)
     if not froms:
@@ -165,6 +171,9 @@ async def transition(pool: asyncpg.Pool, order_id: UUID, to_state: str, *,
                    VALUES ($1,$2,$3,$4,$5)""",
                 order_id, row["from_state"], row["to_state"], reason,
                 _json(payload) if payload is not None else None)
+            if drop_fabricated_for:
+                await drop_fabricated_fills(conn, order_id=order_id,
+                                            cloid=drop_fabricated_for)
             if fill is not None:
                 await apply_fill(conn, order_id=order_id, **fill)
             for f in fills or ():
@@ -197,13 +206,105 @@ def next_state_for_ack(ack, *, tif: str, size: Decimal) -> tuple[str, str | None
     return "acknowledged", None
 
 
+async def apply_fills(pool: asyncpg.Pool, order_id: UUID, *, fills: list[dict],
+                      drop_fabricated_for: str | None = None,
+                      reason: str = "fills_applied",
+                      payload: dict | None = None) -> None:
+    """Apply venue fills to an order WITHOUT moving its state.
+
+    An order that is already `partially_filled` and fills more is still
+    `partially_filled`: there is no legal transition to make, but the fill, the
+    position and the event still have to land — dropping them is what left a partial
+    fill unseen until some later reconcile. Fill + position stay in one transaction.
+    """
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT state FROM orders WHERE id=$1 FOR UPDATE", order_id)
+            if row is None:
+                raise KeyError(f"no order {order_id}")
+            if drop_fabricated_for:
+                await drop_fabricated_fills(conn, order_id=order_id,
+                                            cloid=drop_fabricated_for)
+            applied = 0
+            for f in fills:
+                if await apply_fill(conn, order_id=order_id, **f):
+                    applied += 1
+            if applied:
+                await conn.execute(
+                    """INSERT INTO order_events (order_id, from_state, to_state, reason,
+                                                 payload)
+                       VALUES ($1,$2,$2,$3,$4)""",
+                    order_id, row["state"], reason,
+                    _json({**(payload or {}), "fills_applied": applied}))
+
+
+def is_fabricated(venue_fill_id: str, cloid: str) -> bool:
+    """A fill row the executor invented from an ack aggregate (`<cloid>:<i>`)
+    rather than a venue id. Real venue fill ids are numeric tids."""
+    return bool(cloid) and str(venue_fill_id).startswith(f"{cloid}:")
+
+
+async def drop_fabricated_fills(conn: asyncpg.Connection, *, order_id: UUID,
+                                cloid: str) -> Decimal:
+    """Supersede the ack-derived fill for `cloid` with the venue's own fills.
+
+    An ack's aggregate fill is a locally fabricated row: it stops the gate reading
+    flat exposure before the fills feed answers, but it is not a venue record. Once
+    the venue reports its per-fill ids for the same cloid, keeping both counts the
+    same size twice — a 40% ack fill plus a 100% fill set would read 140% filled
+    and move a position nobody holds. So the fabricated rows are removed,
+    `filled_size`/`avg_fill_price` are recomputed from the surviving venue fills,
+    and the position is reversed by exactly what the fabricated rows had moved.
+
+    Removal is used instead of a price/size tolerance match because the tolerance
+    only works when the venue happens to report the aggregate as one fill: split
+    across two fills (1.0 + 4.0 for a 5.0 order) nothing matches the 2.0 row and
+    the double count survives.
+    """
+    rows = await conn.fetch(
+        "SELECT id, venue_fill_id, price, size FROM fills WHERE order_id=$1", order_id)
+    fabricated = [r for r in rows if is_fabricated(r["venue_fill_id"], cloid)]
+    if not fabricated:
+        return Decimal(0)
+    for r in fabricated:
+        await conn.execute("DELETE FROM fills WHERE id=$1", r["id"])
+    await conn.execute(
+        """UPDATE orders o
+              SET filled_size = coalesce(
+                      (SELECT sum(size) FROM fills WHERE order_id = o.id), 0),
+                  avg_fill_price = (SELECT CASE WHEN sum(size) > 0
+                                                THEN sum(price * size) / sum(size) END
+                                      FROM fills WHERE order_id = o.id),
+                  updated_at = now()
+            WHERE o.id = $1""", order_id)
+    order = await conn.fetchrow("SELECT network, symbol, side FROM orders WHERE id=$1",
+                               order_id)
+    for r in fabricated:
+        await _move_position(conn, network=order["network"], symbol=order["symbol"],
+                             side="sell" if order["side"] == "buy" else "buy",
+                             price=r["price"], size=r["size"])
+    return sum((r["size"] for r in fabricated), Decimal(0))
+
+
 async def apply_fill(conn: asyncpg.Connection, *, order_id: UUID, network: str,
                      symbol: str, side: str, price: Decimal, size: Decimal,
                      fee_usd: Decimal, venue_fill_id: str) -> bool:
     """Fill row + order totals + position movement in ONE transaction (caller's).
 
-    Returns False when the fill was already recorded (idempotent replay).
+    Returns False when the fill was already recorded (idempotent replay): the same
+    `venue_fill_id`, or a fabricated ack fill for this order that already counted
+    this price and size within 10 bps. The tolerance only ever matches fabricated
+    rows, so two genuine venue fills of the same size at the same price are both
+    kept (their tids separate them).
     """
+    if size > 0 and price > 0 and await conn.fetchval(
+            """SELECT 1 FROM fills f JOIN orders o ON o.id = f.order_id
+                WHERE f.order_id = $1 AND f.venue_fill_id LIKE o.cloid || ':%'
+                  AND abs(f.size  - $2) <= $2 * 0.001
+                  AND abs(f.price - $3) <= $3 * 0.001 LIMIT 1""",
+            order_id, size, price):
+        return False
     inserted = await conn.fetchval(
         """INSERT INTO fills (order_id, network, venue_fill_id, price, size, fee_usd)
            VALUES ($1,$2,$3,$4,$5,$6)
@@ -272,7 +373,7 @@ def now() -> datetime:
 
 __all__ = [
     "TERMINAL", "TRANSITIONS", "DuplicateOrder", "IllegalTransition", "OrderRow",
-    "OrderState", "allowed_from", "apply_fill", "derive_cloid", "insert_order",
-    "is_terminal", "next_attempt", "next_state_for_ack", "open_local_orders",
-    "transition",
+    "OrderState", "allowed_from", "apply_fill", "apply_fills", "derive_cloid",
+    "drop_fabricated_fills", "insert_order", "is_fabricated", "is_terminal",
+    "next_attempt", "next_state_for_ack", "open_local_orders", "transition",
 ]

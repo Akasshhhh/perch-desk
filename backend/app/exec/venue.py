@@ -241,10 +241,10 @@ class HyperliquidVenue:
             filled_size=filled,
             avg_price=Decimal(res["avg_price"]) if res["avg_price"] else None,
             resting=res["resting"],
-            # ponytail: the ack's aggregate fill is keyed off the cloid, so a second
-            # partial fill of the SAME order would collide on (network,
-            # venue_fill_id). Real per-fill tids arrive from the user_fills feed;
-            # wire that in before relying on multi-partial-fill accounting.
+            # An aggregate of everything this order filled so far, keyed off the
+            # cloid. The executor records it ONLY when the fills feed has no per-fill
+            # ids for the cloid yet; the real tids (`fills_by_cloid`) supersede it, so
+            # a second partial fill is never lost to this id.
             venue_fill_id=f"{order.cloid}:0" if filled > 0 else None)
 
     async def cancel(self, cloid: str) -> bool:
