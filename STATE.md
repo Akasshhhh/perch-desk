@@ -5,12 +5,12 @@
 
 ## Current Focus
 
-**C4 complete and live-verified on testnet** (only the mainnet account read is unproven — no mainnet key by design). Next: **C5** — thin but complete web app.
+**C5 complete and verified** (161 backend + 21 Jest tests, production build, live smoke). Next: **backend hardening batch** from the three SubQ audits (transaction safety + delivery gaps), then **C6**.
 
 ## Next Command
 
 ```
-/slice C5
+Run the hardening batch: security/transaction findings + structured logs + alert notifier, then /slice C6
 ```
 
 ## Done
@@ -23,6 +23,7 @@
 - [x] **C2 agent pipeline** — verified offline and live: `pytest -q` (pipeline suite) green; fake-provider BTC/ETH/SOL runs with 14 `agent_outputs` per run (per-stage model/tokens/cost). **Live 2026-12-12**: free BTC on `qwen2.5:7b` and paid BTC/ETH/SOL on `deepseek-v4.1-flash-1017` completed end-to-end (explicit `no_trade`; $0.0031–0.0039/paid run after cost correction). Chop v2 (term-clipped) replaced the saturated v1; `as_of` defaults to now for live runs. See `docs/TEST-REPORT-2026-12-12.md`.
 - [x] **C3 risk gate + kill switch** — verified: `pytest -q` **56 passed** (23 new), ruff clean; e2e fake run → intent → gate verdict pass 12/12 checks → approval `pending`; kill round trip with API **stopped**: engage → intent rejected `kill_switch: engaged for network paper`, no ticket → re-arm → next run passes; `UPDATE`/`DELETE` on `audit_log` raise (append-only trigger, re-proven live); mainnet config stricter on all 7 numeric keys + `locked: true`; operator `edit` to $999,999 re-gates → reject, ticket stays pending.
 - [x] **C4 execution (implementation + live testnet)** — verified: `pytest -q` **151 passed**, ruff clean; two independent SubQ reviews plus five live-discovered fix rounds. **Live testnet on master `0xf5fd…`/agent `0x5632…`**: entry 0.00103 BTC @ 48155 (oid `67017050220`, tid `315638913829913`), protective Stop Market trigger 47235 reduce-only (oid `67018716088`), leverage set 1x, partial close 0.00051 @ 48207 (oid `67019032962`, tid `819982621191582`), kill `--apply` cancelled the stop (open orders 0), reconcile clean on orders **and** positions, remainder + dust flattened → positions `[]`, open orders `0`. Paper e2e and 151 offline tests cover the rest. `docker build backend` succeeds.
+- [x] **C5 web app** — verified: backend `pytest -q` **161 passed**, ruff clean; frontend **21 Jest tests**, `npm run build` passes (also with the API down); live smoke `/login → /runs → /desk → /history`, anon writes 401, unknown action 404, `POST /api/runs` → 202 + **one** run row, SSE closes with `done`; HMAC session cookie (never the password) + allow-listed write proxy adds `x-operator-password` server-side; persistent bar (network/model/kill/mainnet), mainnet banner, non-colour PnL, tabular-nums; `docker compose build web` + `config` OK. `DECISIONS.md` + root `README.md` written.
 
 - Also fixed this session: the live `/info orderStatus` **nested shape** (`{"order":{"order":{...},"status":"filled"}}`) is now parsed by one `parse_order_status` normaliser used by `_venue_truth`, `_ack_unverified`, `fills_by_cloid` and `reconcile` — a real fill no longer reads as `ack_unverified`, and `fills_by_cloid` keeps the oid. And the executor now sets the venue's leverage from the intent (`update_leverage`, read from `user_state`, default 20 cross) inside the per-symbol lock before an opening order; reduce-only/stop never change it. Evidence: `pytest -q` **144 passed**, `ruff check .` clean, paper e2e green; regression tests cover nested filled (ack verified, fill written, position moved, latency sampled, stop placed), nested resting, `unknownOid`, legacy flat, and leverage set-vs-not.
 - [x] **C4 position reconciliation + audited adoption** — verified: `pytest -q` **151 passed** (3 new), `ruff check .` clean. `reconcile --network` now diffs the SECOND ledger: `position_mismatch` (same symbol, local signed size != venue size), `local_position_only` (venue flat on a local symbol), `venue_position_only` (venue symbol absent/zero locally); zero-size = flat on both sides; same single `reconciliations` row; still never overwrites. `resolve_positions` / `--adopt-positions --reason ...` sets each local position to the venue's signed size/entry (a venue-flat symbol is kept at 0), writes one `audit_log(action='positions_adopted')` with before/after, refuses an empty reason and paper, and touches no order. **Live read-only proof on testnet**: reconcile 7 → `local_position_only [{BTC, 0.00001}]`; adopt (`--reason venue_flat_local_dust_after_denied_ack`) → BTC 0.00001@48155 → size 0, entry null; reconcile 8 → every diff empty; audit row `operator / operator / testnet`. No venue order placed or cancelled.
@@ -75,15 +76,15 @@
 - [ ] Mainnet profile: reads account, refuses to trade while locked — refuse-while-locked proven with zero keys; account read pending a mainnet key (deliberately not configured)
 
 ### C5 — Web app
-- [ ] Next.js App Router + TypeScript + SSE
-- [ ] Run view with streaming agents/debate/intent/verdict
-- [ ] Desk view: equity, positions, orders, fills
-- [ ] Approval ticket with per-check lines + edit size
-- [ ] Persistent kill switch/network/model bar; unmistakable mainnet banner
-- [ ] History: runs, decisions, orders, audit, cost, latency histogram
-- [ ] Loading/empty/error/disconnected/stale states
-- [ ] `tabular-nums`; non-color side/PnL; keyboard reachable; laptop width
-- [ ] One login; no open write endpoint; roles documented in DECISIONS.md
+- [x] Next.js App Router + TypeScript + SSE — `frontend/`, SSE relay `/api/stream/[run_id]`, DB-polling stream with heartbeat; verified `npm run build`
+- [x] Run view with streaming agents/debate/intent/verdict — `/runs/[id]` per-agent cards, intent, gate verdict, ticket
+- [x] Desk view: equity, positions, orders, fills — `/desk`, stale marker, pending tickets, operator controls
+- [x] Approval ticket with per-check lines + edit size — component + Jest test; edit re-gates per CONTRACTS
+- [x] Persistent kill switch/network/model bar; unmistakable mainnet banner — on every page; banner test
+- [x] History: runs, decisions, orders, audit, cost, latency histogram — `/history` with CSS histogram + p50/p95
+- [x] Loading/empty/error/disconnected/stale states — implemented across views
+- [x] `tabular-nums`; non-color side/PnL; keyboard reachable; laptop width — `LONG · BUY` / `+$12.40` + word, focus-visible, 1280px
+- [x] One login; no open write endpoint; roles documented in DECISIONS.md — HMAC session cookie (never the password), allow-listed write proxy adds `x-operator-password` server-side; roles in DECISIONS
 
 ### C6 — Chat copilot
 - [ ] Streaming chat with tools (runs, positions, orders, market, limits)
@@ -116,7 +117,7 @@
 
 1. Live ctx snapshots write intra-hour `funding_rates` rows at receive time — C2's chop score must tolerate extra same-rate samples (or filter ctx writes to on-hour in a later `fix(data)` commit).
 2. Live forming candles are last-write-wins; a feed stop mid-hour leaves a partial candle until the next backfill rerun heals it.
-3. No `backend/Dockerfile` yet — full `docker compose up` build of `api` lands with the API/execution slice.
+3. ~~No `backend/Dockerfile`~~ — resolved: `backend/Dockerfile` and `frontend/Dockerfile` exist; `docker compose build api`/`web` verified.
 4. News source is Cointelegraph (CoinDesk RSS bot-blocks scripts); URL env-configurable.
 5. Chop score v1 saturates at 100 on this week's real data (24h range 21% dominates) — pinned formula, rebalance weights only as v2; note in DECISIONS.md at results time.
 6. `pm_memory` view is `LIMIT 50` (PM reads 10 per symbol) — ceiling documented in schema comment.
@@ -125,7 +126,7 @@
 9. Daily-loss check counts unrealized PnL only until C4 fills exist — extension point is check 8 in `app/risk/gate.py`.
 10. Append-only live enforcement is the DB trigger; `REVOKE UPDATE/DELETE` from a dedicated app role is deferred to the production role split (the single `desk` role also owns DDL) — noted in `schema.sql`.
 11. Kill switch records the `flatten` flag now; C4's execution layer acts on it and cancels open orders.
-12. `POST /api/kill-switch`, `POST /api/approvals/{id}/decide`, `GET /api/audit` are unauthenticated until the C5 operator session lands (flagged in code comments).
+12. ~~Unauthenticated kill/approve/audit~~ — resolved: `require_operator` guards kill (engage + re-arm), approvals, network, unlock/lock; 503 when no password. `GET /api/audit` is read-only. C5 adds the HMAC session cookie + write proxy.
 13. `positions` table added in C3 (gate reads it for caps); C4 fills it from venue state.
 14. **Chop v1 saturates at 100** (range term dominates; OI change is 0 because OI history is not backfilled) — every live run says `no_trade`. Fix chop v2 + backfill OI before relying on live intents for the demo. Details: `docs/TEST-REPORT-2026-12-12.md` F8.
 15. Gate freshness reads mark/ctx snapshots; hour-truncated `as_of` can hide intra-hour marks (F7). Run the live WS feed (or align marks) for gate-passing demo runs.
@@ -142,6 +143,10 @@
 26. C4 orderStatus/leverage fix (this session): the nested-shape parser is proven offline against the reported live payload and the legacy flat shape; the leverage read assumes the venue default is **20 cross when a symbol is flat** (only a position carries a stored leverage). Residual risk: an operator-triggered live testnet run is the only end-to-end proof of the venue's real reply and the leverage effect; no live order was placed here.
 27. **Stop trigger rounding (this session)**: the trigger is rounded with `round_price` (5 sig figs, `6-szDecimals` decimals), which can round a sell-stop *up* by one tick (47235.02 -> 47235.0 is a rounding *down*; 47235.06 would go up). The venue rejected the unrounded value outright, so this is strictly better, but the direction is not stop-side-aware — make it conservative per side (sell -> floor, buy -> ceil) only if a live target ever sits on a rounding boundary. `ensure_stop` refuses while the kill switch is engaged and on mainnet without an unlock window; the operator must re-arm/unlock first. Live proof of `--ensure-stop` on the existing testnet entry is the operator's step; no venue write was made here.
 28. **Position reconciliation (this session)**: `reconcile` now diffs positions too, and `resolve_positions` / `--adopt-positions` is CLI-only (no API route yet — wire it into the C5 operator view). Adoption sets size/entry/mark/PnL/funding from the venue using `_dec`, which normalises the venue's string numerics; a venue that reports a flat position as an absent row and one that reports `szi: "0"` are both treated as flat. Adoption trusts `/info`, so it is only as correct as the venue read — the same reason the report never auto-applies it.
+29. C5: SSE deltas are per-stage, not per-token (heartbeat 15s); acceptable for the demo, per-token is a polish item.
+30. C5: live free-model runs need a running Ollama (or a configured OpenAI-compatible free endpoint); without one the run page shows an honest failure.
+31. C5: `middleware.ts` checks cookie presence only (edge has no `node:crypto`); the HMAC is verified in every route handler.
+32. **Security audit (2026-12-13) — pending hardening batch**: stop-cancel `False` handling, filled-stop fill application, fabricated-vs-venue fill totals, ingest-after-kill-cancel, mainnet `--apply` lock check, claim release on refusal, byte-safe `compare_digest` + auth rate limit, side-aware price rounding, reconcile fill diffs, audit-inside-transaction, per-stage untrusted-text fencing. Cross-cutting: structured logs with run/order ids, alert notifier, `make kill` operator header. Ponytail cleanup: unused DB helpers, dead types, duplicate `_dec`, `PaperVenue.cancelled`.
 
 ## Decisions This Session
 
