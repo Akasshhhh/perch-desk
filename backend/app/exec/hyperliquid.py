@@ -147,7 +147,7 @@ def sdk_cloid(cloid: str | None = None):
 def place_order(exchange, *, symbol: str, is_buy: bool, size: Decimal,
                 limit_price: Decimal, tif: str | None = None,
                 trigger_price: Decimal | None = None, reduce_only: bool = False,
-                cloid: str | None = None) -> dict:
+                cloid: str | None = None, sz_decimals: int | None = None) -> dict:
     """One order through the SDK. Trigger orders are reduce-only market stops.
 
     Every numeric crosses the boundary as a `float`: the SDK's `float_to_wire` does
@@ -155,8 +155,19 @@ def place_order(exchange, *, symbol: str, is_buy: bool, size: Decimal,
     `ValueError: Unknown format code 'f' for object of type 'str'` before a byte is
     signed, and a `Decimal` fails the `abs(float(rounded) - x)` comparison. The live
     protective stop never reached the venue for exactly that reason.
+
+    **A trigger price is rounded HERE or not sent at all.** Live: the runner passed the
+    raw stop (47235.02) as `triggerPx`; BTC allows one price decimal, and the venue
+    rejected the whole stop with `Order has invalid price.` — the position sat naked
+    behind a `rejected` row. Rounding needs `sz_decimals`, so a caller that cannot
+    supply it gets a `RoundError` instead of a wire order (fail closed, never guess).
     """
     if trigger_price is not None:
+        if sz_decimals is None:
+            raise RoundError(
+                f"refusing to submit unrounded trigger price {trigger_price}: rounding "
+                "needs the symbol's szDecimals (5 sig figs, 6-szDecimals decimals)")
+        trigger_price = round_price(Decimal(trigger_price), sz_decimals)
         order_type = {"trigger": {"triggerPx": float(trigger_price), "isMarket": True,
                                   "tpsl": "sl"}}
     else:

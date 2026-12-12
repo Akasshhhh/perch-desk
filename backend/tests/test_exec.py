@@ -1660,14 +1660,15 @@ def test_sdk_wire_accepts_every_numeric_we_hand_it():
     ex = FakeExchange()
     hl.place_order(ex, symbol="BTC", is_buy=False, size=Decimal("0.00103"),
                    limit_price=Decimal("47654.6"), trigger_price=Decimal("47000.5"),
-                   reduce_only=True, cloid=cloid)
+                   reduce_only=True, cloid=cloid, sz_decimals=5)
     trigger = seen["order_type"]["trigger"]
     assert not isinstance(trigger["triggerPx"], str)          # the exact bug
     assert isinstance(trigger["triggerPx"], float)
     assert isinstance(seen["sz"], float) and isinstance(seen["limit_px"], float)
 
     wire = wire_of()                                          # raises if any str is back
-    assert wire["t"]["trigger"]["triggerPx"] == "47000.5"      # a real, formatted price
+    # 5 sig figs then (6 - szDecimals) decimals: BTC's one decimal, trimmed on the wire
+    assert wire["t"]["trigger"]["triggerPx"] == "47000"        # a real, formatted price
     assert wire["t"]["trigger"]["isMarket"] is True and wire["t"]["trigger"]["tpsl"] == "sl"
     assert wire["p"] == "47654.6" and wire["s"] == "0.00103"
     assert wire["r"] is True and wire["b"] is False and wire["a"] == 3
@@ -1982,7 +1983,8 @@ async def test_live_nested_filled_status_verifies_the_ack_and_places_the_stop(
     v = venue_mod.HyperliquidVenue(creds, read_only=False, info=info, exchange=object())
 
     def fake_place(_exchange, *, symbol, is_buy, size, limit_price, tif=None,
-                   trigger_price=None, reduce_only=False, cloid=None):
+                   trigger_price=None, reduce_only=False, cloid=None,
+                   sz_decimals=None):
         if trigger_price is not None:
             return {"accepted": True, "oid": "9002", "filled": "0", "avg_price": None,
                     "resting": True, "error": None}

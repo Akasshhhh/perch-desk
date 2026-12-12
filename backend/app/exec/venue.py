@@ -302,7 +302,10 @@ class HyperliquidVenue:
                 symbol=order.symbol, is_buy=order.side == "buy", size=order.size,
                 limit_price=order.price, tif=order.tif,
                 trigger_price=order.trigger_price, reduce_only=order.reduce_only,
-                cloid=order.cloid)
+                cloid=order.cloid,
+                # The adapter rounds a trigger price with the venue's own rules; it
+                # refuses to send one unrounded, so it needs the symbol's decimals.
+                sz_decimals=await self.sz_decimals(order.symbol))
         # The ack timestamp is taken AFTER the venue round trip returns, otherwise
         # the latency histogram measures local work and hides the venue.
         now = datetime.now(tz=UTC)
