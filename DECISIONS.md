@@ -96,6 +96,19 @@ returned empty data. Corrected with a fail-closed identity guard (`36a8abf`) and
 - No chat panel until C6; no confirm-card until the chat writes exist.
 - OI history and honest latency percentiles wait for a continuously running live feed.
 
+## C5 — web app decisions
+
+- **One operator role, one credential.** No per-user accounts: the operator password
+  is checked by FastAPI, the web stores an HMAC of it in an httpOnly cookie, and
+  every write route handler adds `x-operator-password` server-side. Roles are
+  documented here rather than built: a real deployment puts SSO in front of both.
+- **Browser never calls FastAPI.** Server components read; Next route handlers write.
+  No CORS change, no credential on the client, no `NEXT_PUBLIC_*` secrets anywhere.
+- **The run stream is a DB poller,** not an in-process bus: replay works after a
+  restart and from any worker, at the cost of stage-level (not token-level) deltas.
+- **The gate is shown verbatim.** Every check renders observed/limit/reason; the edit
+  path says "re-gates" and can never claim a limit was raised.
+
 ## What must be true before unlocking mainnet with real size
 
 1. Testnet round trip repeated cleanly: open with stop, partial close, kill, restart reconcile.
