@@ -25,6 +25,13 @@ kill:
 		-H 'content-type: application/json' \
 		-d '{"engage":true,"flatten":false,"reason":"cli"}'
 
+# Operator-only: also cancel open orders on the venue (paper: local state).
+kill-hard:
+	cd backend && python -m app.risk.kill --engage --apply --reason "operator halt"
+
+reconcile:
+	cd backend && python -m app.exec.reconcile   # --network testnet to target one
+
 fmt:
 	cd backend && ruff format .
 	cd frontend && npm run format
