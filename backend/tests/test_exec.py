@@ -2352,3 +2352,64 @@ async def test_a_fabricated_aggregate_never_marks_a_partial_venue_fill_filled(po
     assert Decimal(await pool.fetchval(
         "SELECT filled_size FROM orders WHERE id=$1", first.order_id)) == Decimal("1.5")
 
+
+class CancelRacesFillVenue(FakeVenue):
+    """The venue executes one more fill in the instant the cancel lands."""
+
+    async def cancel(self, cloid: str, symbol: str = "") -> bool:
+        self.venue_fills = [{"tid": "c1", "px": "100", "sz": "2", "fee": "0.1"},
+                            {"tid": "c2", "px": "100", "sz": "1", "fee": "0.1"}]
+        self.venue_status = "canceled"
+        return await super().cancel(cloid, symbol)
+
+
+async def test_kill_cancel_ingests_a_fill_that_lands_during_the_cancel(
+        pool, monkeypatch):
+    """S4: a fill that lands while the cancel is in flight was orphaned by the
+    transition to `cancelled` (position understated the venue)."""
+    first = await _partially_filled_entry(pool)
+    venue = CancelRacesFillVenue()
+    monkeypatch.setattr(rec, "build_venue", lambda *a, **k: venue)
+
+    report = await kill.engage(pool, NET, actor="operator", reason="operator halt",
+                               cancel_apply=True)
+    assert report["failed"] == []
+    entry = await pool.fetchrow("SELECT state, filled_size FROM orders WHERE id=$1",
+                                first.order_id)
+    assert entry["state"] == "cancelled"
+    assert Decimal(entry["filled_size"]) == 3               # the late fill landed
+    pos = await pool.fetchrow(
+        "SELECT size FROM positions WHERE network=$1 AND symbol='BTC'", NET)
+    assert Decimal(pos["size"]) == 3
+
+
+async def test_mainnet_cancel_pass_refuses_without_an_unlock(pool, monkeypatch):
+    """S5: `--apply` built a writable venue for mainnet with no unlock window."""
+    built = []
+    monkeypatch.setattr(rec, "build_venue",
+                        lambda *a, **k: built.append(k) or FakeVenue())
+    with pytest.raises(VenueError, match="mainnet is locked"):
+        await rec.cancel_open_orders(pool, "mainnet", apply=True)
+    assert built == []                                      # no client, no venue call
+    assert await unlock.is_unlocked(pool, "mainnet") is False
+
+
+async def test_a_refusal_before_submit_releases_the_claim_so_an_operator_can_retry(
+        pool):
+    """S6: a re-gate reject stranded the approved ticket on a claimed slot: the
+    retry hit `noop` forever and the operator had no way back."""
+    _run_id, intent = await seed_run(pool)
+    await kill.engage(pool, NET, actor="operator", reason="halt")
+    res = await execute_approved(pool, intent.intent_id)
+    assert res.status == "refused"
+
+    ticket = await pool.fetchrow(
+        "SELECT status, claimed_at FROM approvals WHERE intent_id=$1", intent.intent_id)
+    assert ticket["status"] == "approved" and ticket["claimed_at"] is None
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='approval_claim_released'") == 1
+    assert await pool.fetchval("SELECT count(*) FROM orders") == 0
+
+    await kill.re_arm(pool, NET, actor="operator", reason="re-armed")
+    retry = await execute_approved(pool, intent.intent_id)
+    assert retry.status == "executed" and retry.state == "filled"

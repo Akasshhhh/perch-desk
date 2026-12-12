@@ -134,6 +134,31 @@ async def ticket_status(pool: asyncpg.Pool, intent_id: UUID) -> str | None:
     return await pool.fetchval("SELECT status FROM approvals WHERE intent_id=$1", intent_id)
 
 
+async def release(pool: asyncpg.Pool, intent_id: UUID, *, run_id: UUID | None = None,
+                  actor: str = "executor", reason: str = "execution_refused") -> bool:
+    """Give back a claim taken by `claim()` when nothing ever reached the venue.
+
+    A claim is a lease on one execution, not a verdict: a refusal before submit (a
+    re-gate reject, a kill engage, a network mismatch, a PM reject) leaves the ticket
+    `approved` with `claimed_at` cleared so an operator can retry. Every release is
+    audited. Never called after a submit — the order row owns the attempt from then
+    on, and a second claim must never produce a second venue order.
+    """
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            freed = await conn.fetchval(
+                """UPDATE approvals SET claimed_at=NULL
+                    WHERE intent_id=$1 AND status='approved' AND claimed_at IS NOT NULL
+                  RETURNING 1""", intent_id)
+            if not freed:
+                return False
+            await audit(conn, actor=actor, actor_type="system",
+                        action="approval_claim_released", network=settings.network,
+                        run_id=run_id,
+                        payload={"intent_id": str(intent_id), "reason": reason})
+            return True
+
+
 async def decide(pool: asyncpg.Pool, intent_id: UUID, *, action: str,
                  notional: Decimal | None = None, actor: str = "operator",
                  actor_type: str = "operator") -> dict:
@@ -188,4 +213,4 @@ async def decide(pool: asyncpg.Pool, intent_id: UUID, *, action: str,
 
 
 __all__ = ["ACTION_LIMITS_NOTE", "ApprovalError", "claim", "create_pending", "decide",
-           "load_intent"]
+           "load_intent", "release"]
