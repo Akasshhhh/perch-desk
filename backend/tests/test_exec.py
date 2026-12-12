@@ -57,17 +57,17 @@ async def seed_market(pool, symbol="BTC", at=None, price="100"):
 
 async def seed_run(pool, *, symbol="BTC", notional="500", pm="approve",
                    network=NET, with_ticket=True, approved=True,
-                   at=None) -> tuple[UUID, OrderIntent]:
+                   at=None, price="100", **intent_kw) -> tuple[UUID, OrderIntent]:
     """A run + intent + PM decision, mirrored from the pipeline's persistence.
 
     `approved=False` leaves the ticket pending for approval-flow tests; the default
     approves it the way an operator would, so the executor can claim it.
     """
-    at = await seed_market(pool, symbol, at)
+    at = await seed_market(pool, symbol, at, price=price)
     run_id = await insert_run(pool, as_of=at, symbol=symbol, network=network,
                               model_profile="test")
     intent = mk_intent(run_id=run_id, as_of=at, symbol=symbol,
-                       notional_usd=Decimal(notional))
+                       notional_usd=Decimal(notional), **intent_kw)
     await insert_agent_output(pool, run_id, role="trader", stage="intent", model="test",
                               content=intent.model_dump(), usage=Usage())
     await insert_decision(pool, run_id, intent_id=intent.intent_id,
@@ -158,7 +158,8 @@ MASTER_AND_AGENT = {MASTER: {"role": "user"},
 class FakeVenue:
     """Deterministic venue double. Records every submit so tests can count them."""
 
-    network = "testnet"
+    # The active network, like the real venue the executor builds for it.
+    network = settings.network
 
     def __init__(self, *, sz_decimals: int = 5, ack: str = "fill",
                  timeout: bool = False, venue_has_order: bool = False,
@@ -1247,6 +1248,123 @@ async def test_resting_order_records_a_pending_stop_placed_on_first_fill(pool):
     assert stop["state"] == "acknowledged" and stop["reduce_only"] is True
 
 
+# --- the live reject: an unrounded trigger price never reaches the venue -----
+
+
+class StopRejectVenue(FakeVenue):
+    """A venue that rejects ONLY the trigger order, exactly as the live one did:
+    `triggerPx 47235.02` on BTC -> `Order has invalid price.`"""
+
+    async def submit(self, order):
+        if order.trigger_price is not None:
+            self.submits.append(order)
+            return VenueAck(accepted=False, ack_ts=datetime.now(tz=UTC),
+                            reject_reason="Order has invalid price.")
+        return await super().submit(order)
+
+
+async def test_stop_trigger_is_rounded_to_the_venue_tick(pool):
+    """Live: the raw stop (47235.02) was passed as `triggerPx` while only the limit
+    price was rounded. BTC allows one price decimal, so the venue rejected the whole
+    stop and the position stood unmanaged. The trigger leaves rounded now."""
+    _run_id, intent = await seed_run(pool, price="47500",
+                                     stop_loss=Decimal("47235.02"))
+    fake = FakeVenue()
+    res = await execute_approved(pool, intent.intent_id, venue=fake)
+    assert res.state == "filled", res
+
+    stop = fake.submits[-1]
+    assert stop.reduce_only is True and stop.trigger_price is not None
+    assert stop.trigger_price == Decimal("47235.0")
+    assert str(stop.trigger_price) == "47235.0"      # five sig figs, one decimal
+    assert str(stop.price) == "47235.0"
+    row = await pool.fetchrow("SELECT price, state FROM orders WHERE id=$1",
+                              res.stop_order_id)
+    assert str(row["price"]) == "47235.0" and row["state"] == "acknowledged"
+
+
+async def test_ensure_stop_replaces_a_rejected_stop_and_is_idempotent(pool):
+    """Operator recovery for the live case: the entry filled, its stop was rejected,
+    the position has no venue-side protection. `ensure_stop` places exactly one live
+    reduce-only stop at the rounded price, and a second call changes nothing."""
+    _run_id, intent = await seed_run(pool, price="47500",
+                                     stop_loss=Decimal("47235.02"))
+    res = await execute_approved(pool, intent.intent_id, venue=StopRejectVenue())
+    assert res.state == "filled", res
+    rejected = await pool.fetchrow(
+        """SELECT id, cloid, state, reject_reason FROM orders
+            WHERE parent_order_id=$1 AND order_role='stop'""", res.order_id)
+    assert rejected["state"] == "rejected"
+    assert rejected["reject_reason"] == "Order has invalid price."
+    filled = Decimal(await pool.fetchval("SELECT filled_size FROM orders WHERE id=$1",
+                                         res.order_id))
+
+    venue = FakeVenue()
+    out = await exec_runner.ensure_stop(pool, res.order_id, venue=venue,
+                                        actor="operator")
+    assert out["created"] is True and out["state"] == "acknowledged"
+    assert out["stop_order_id"] != str(rejected["id"])
+    assert str(out["trigger_price"]) == "47235.0"
+    assert Decimal(out["size"]) == filled
+    assert out["ack"]["accepted"] is True and out["ack"]["resting"] is True
+    assert len(venue.submits) == 1
+    assert venue.submits[0].reduce_only is True
+    assert venue.submits[0].trigger_price == Decimal("47235.0")
+    assert venue.submits[0].cloid != rejected["cloid"]      # a new attempt/cloid
+
+    again = await exec_runner.ensure_stop(pool, res.order_id, venue=venue)
+    assert again["created"] is False and again["stop_order_id"] == out["stop_order_id"]
+    assert len(venue.submits) == 1                          # nothing re-sent
+    assert await pool.fetchval(
+        "SELECT count(*) FROM orders WHERE parent_order_id=$1 AND order_role='stop'",
+        res.order_id) == 2
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='stop_ensured'") == 2
+
+    with pytest.raises(exec_runner.ExecRefused, match="opening entry"):
+        await exec_runner.ensure_stop(pool, UUID(out["stop_order_id"]), venue=venue)
+
+
+async def test_ensure_stop_refuses_anything_but_a_filled_entry(pool):
+    _run_id, limit = await seed_run(pool, notional="500")
+    limit = OrderIntent.model_validate(
+        {**limit.model_dump(), "order_type": "limit", "limit_price": "100"})
+    await pool.execute(
+        "UPDATE agent_outputs SET content=$2::jsonb WHERE run_id=$1 AND stage='intent'",
+        limit.run_id, json.dumps(limit.model_dump(), default=str))
+    res = await execute_approved(pool, limit.intent_id, venue=FakeVenue(ack="rest"))
+    assert res.state == "acknowledged"
+    with pytest.raises(exec_runner.ExecRefused, match="needs a filled entry"):
+        await exec_runner.ensure_stop(pool, res.order_id, venue=FakeVenue())
+    assert await pool.fetchval(
+        "SELECT count(*) FROM orders WHERE order_role='stop'") == 0
+
+
+def test_an_unrounded_trigger_never_reaches_the_sdk():
+    """The adapter is the last boundary: a trigger it cannot round is refused
+    outright, so no caller can reproduce the live invalid-price reject."""
+    seen: dict = {}
+
+    class FakeExchange:
+        def order(self, **kw):
+            seen.clear()
+            seen.update(kw)
+            return {"status": "ok",
+                    "response": {"data": {"statuses": [{"resting": {"oid": 7}}]}}}
+
+    with pytest.raises(RoundError, match="szDecimals"):
+        hl.place_order(FakeExchange(), symbol="BTC", is_buy=False,
+                       size=Decimal("0.5"), limit_price=Decimal("47235"),
+                       trigger_price=Decimal("47235.02"), reduce_only=True)
+    assert seen == {}                                    # the SDK was never called
+
+    hl.place_order(FakeExchange(), symbol="BTC", is_buy=False, size=Decimal("0.5"),
+                   limit_price=Decimal("47235"), trigger_price=Decimal("47235.02"),
+                   reduce_only=True, sz_decimals=5)
+    trigger_px = seen["order_type"]["trigger"]["triggerPx"]
+    assert trigger_px == 47235.0 and isinstance(trigger_px, float)
+
+
 async def test_a_filled_ack_without_avg_price_still_records_a_fill(pool):
     """Finding 13: never silently drop a fill because the ack omitted a price."""
     _run_id, intent = await seed_run(pool, notional="500")
@@ -1982,10 +2100,13 @@ async def test_live_nested_filled_status_verifies_the_ack_and_places_the_stop(
     creds = venue_mod.Credentials("testnet", MASTER, KEY, "https://x")
     v = venue_mod.HyperliquidVenue(creds, read_only=False, info=info, exchange=object())
 
+    stop_calls: list[int | None] = []
+
     def fake_place(_exchange, *, symbol, is_buy, size, limit_price, tif=None,
                    trigger_price=None, reduce_only=False, cloid=None,
                    sz_decimals=None):
         if trigger_price is not None:
+            stop_calls.append(sz_decimals)
             return {"accepted": True, "oid": "9002", "filled": "0", "avg_price": None,
                     "resting": True, "error": None}
         return {"accepted": True, "oid": "7001", "filled": str(size),
@@ -2008,6 +2129,7 @@ async def test_live_nested_filled_status_verifies_the_ack_and_places_the_stop(
         "AND order_role='stop'", res.order_id)
     assert stop is not None and Decimal(stop["size"]) == 5
     assert stop["state"] == "acknowledged" and stop["reduce_only"] is True
+    assert stop_calls == [5]          # the adapter was told how to round the trigger
     assert await pool.fetchval(
         "SELECT count(*) FROM audit_log WHERE action='exec_unverified'") == 0
 

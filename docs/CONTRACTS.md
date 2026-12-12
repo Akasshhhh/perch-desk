@@ -141,7 +141,14 @@ Execution invariants:
   ('cancelled','rejected','expired')` — at most one live ENTRY order per intent,
   enforced by the database, so a double approve or a restart race loses there.
 * Stops are their own `orders` row (`order_role='stop'`, `parent_order_id`, own
-  cloid) and rest on the venue as reduce-only trigger orders.
+  cloid) and rest on the venue as reduce-only trigger orders. The trigger price is
+  rounded to the venue's tick at the adapter boundary (`sz_decimals`) or the submit
+  is refused with a `RoundError` — an unrounded trigger never reaches the venue.
+  A rejected stop is recoverable without a second entry:
+  `python -m app.exec.runner --ensure-stop <order_id>` re-runs the same placement
+  path for a `filled` entry (one live stop at `filled_size`; idempotent, a rejected
+  stop gets a new attempt/cloid, and it still needs the mainnet unlock + a re-armed
+  kill switch).
 * `fills` and the `positions` movement are written in the same transaction as
   the state transition: the gate can never read an exposure a fill did not make.
 

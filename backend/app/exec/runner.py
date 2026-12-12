@@ -301,8 +301,8 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
     # trigger order; a rest that never fills records a pending stop instead.
     if (not intent.reduce_only and intent.stop_loss
             and result.state in ("acknowledged", "partially_filled", "filled")):
-        result.stop_order_id = await _sync_stop(pool, venue, order_id, network=network,
-                                                run_id=run_id)
+        stop = await _sync_stop(pool, venue, order_id, network=network, run_id=run_id)
+        result.stop_order_id = stop.order_id if stop is not None else None
     return result
 
 
@@ -671,9 +671,27 @@ async def _settle(pool: asyncpg.Pool, venue: Venue, intent: OrderIntent, order_i
                       latency_ms=latency_ms)
 
 
+@dataclass
+class StopOutcome:
+    """What `_sync_stop` did.
+
+    `order_id is None` means nothing filled yet, so only a `stop_pending` event was
+    written. `created` is True when this call inserted a new stop attempt row (a new
+    cloid); False when an already-live stop was reused as-is. `ack` is the venue's
+    reply for the submit this call made, and None when it made none.
+    """
+
+    order_id: UUID | None
+    created: bool = False
+    state: str | None = None
+    size: Decimal | None = None
+    trigger_price: Decimal | None = None
+    ack: VenueAck | None = None
+
+
 async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
                      network: str, run_id: UUID | None,
-                     actor: str = "executor") -> UUID | None:
+                     actor: str = "executor") -> StopOutcome | None:
     """The protective stop, sized to what actually filled and resting on the venue.
 
     * nothing filled yet -> the stop is recorded as pending on the entry's event
@@ -702,22 +720,29 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
                VALUES ($1,$2,$2,'stop_pending',$3)""",
             parent_id, await pool.fetchval("SELECT state FROM orders WHERE id=$1", parent_id),
             json.dumps({"stop_price": str(stop_px), "note": "placed on the first fill"}))
-        return None
+        return StopOutcome(order_id=None, size=filled, trigger_price=stop_px)
 
     live = await pool.fetchrow(
-        """SELECT id, cloid, size FROM orders
+        """SELECT id, cloid, size, price, state FROM orders
             WHERE parent_order_id=$1 AND order_role='stop'
               AND state <> ALL($2::text[]) ORDER BY created_at DESC LIMIT 1""",
         parent_id, sorted(om.TERMINAL))
     if live is not None and Decimal(live["size"]) == filled:
-        return live["id"]
+        return StopOutcome(order_id=live["id"], state=live["state"],
+                           size=Decimal(live["size"]),
+                           trigger_price=Decimal(live["price"])
+                           if live["price"] is not None else None)
     if live is not None:
         # The position grew: cancel the resting stop, then terminal-ise its row.
         try:
             await venue.cancel(live["cloid"], parent["symbol"])
         except (TimeoutError, OSError, VenueError):
             log.exception("stop cancel failed for %s", live["cloid"])
-            return live["id"]   # keep the live row: never leave the position naked
+            # Keep the live row: never leave the position naked.
+            return StopOutcome(order_id=live["id"], state=live["state"],
+                               size=Decimal(live["size"]),
+                               trigger_price=Decimal(live["price"])
+                               if live["price"] is not None else None)
         await om.transition(pool, live["id"], "cancelled", reason="stop_resize",
                             payload={"new_size": str(filled)})
 
@@ -725,6 +750,10 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
     sz_dec = await venue.sz_decimals(parent["symbol"])
     attempt = await om.next_attempt(pool, parent["intent_id"], "stop", network)
     cloid = om.derive_cloid(parent["intent_id"], "stop", attempt)
+    # The venue's price rules are applied ONCE, here: the rounded value is both the
+    # row's price and the trigger handed to the adapter. Live: the raw stop went out
+    # as `triggerPx` (47235.02, BTC allows one decimal) and the venue rejected the
+    # stop, leaving the position unmanaged behind a `rejected` row.
     stop_px_rounded = _rp(stop_px, sz_dec)
     async with pool.acquire() as conn:
         stop_id = await om.insert_order(
@@ -740,7 +769,7 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
         ack = await venue.submit(VenueOrder(
             network=network, symbol=parent["symbol"], side=stop_side, size=filled,
             price=stop_px_rounded, order_type="market", tif="Gtc",
-            reduce_only=True, cloid=cloid, trigger_price=stop_px))
+            reduce_only=True, cloid=cloid, trigger_price=stop_px_rounded))
     except Exception as e:  # noqa: BLE001 — a failed stop submit must be recorded
         if isinstance(e, (TimeoutError, OSError, VenueError)):
             await om.transition(pool, stop_id, "expired", reason="stop_submit_timeout",
@@ -757,22 +786,104 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
             await audit(conn, actor=actor, actor_type="system",
                         action="stop_place_failed", network=network, run_id=run_id,
                         order_id=stop_id, payload={"error": type(e).__name__})
-        return stop_id
+        return StopOutcome(order_id=stop_id, created=True, state="submitted",
+                           size=filled, trigger_price=stop_px_rounded)
     if not ack.accepted:
         await om.transition(pool, stop_id, "rejected", reason="stop_venue_reject",
                             payload={"reject_reason": ack.reject_reason},
                             sets={"reject_reason": ack.reject_reason})
-        return stop_id
+        async with pool.acquire() as conn:
+            await audit(conn, actor=actor, actor_type="system",
+                        action="stop_rejected", network=network, run_id=run_id,
+                        order_id=stop_id,
+                        payload={"parent_order_id": str(parent_id),
+                                 "trigger": str(stop_px_rounded),
+                                 "reject_reason": ack.reject_reason})
+        return StopOutcome(order_id=stop_id, created=True, state="rejected",
+                           size=filled, trigger_price=stop_px_rounded, ack=ack)
     to_state, state_reason = om.next_state_for_ack(ack, tif="Gtc", size=filled)
     await om.transition(pool, stop_id, to_state, reason=state_reason or "stop_resting",
-                        payload={"venue_oid": ack.venue_oid, "stop": str(stop_px)},
+                        payload={"venue_oid": ack.venue_oid, "stop": str(stop_px_rounded)},
                         sets={"venue_oid": ack.venue_oid})
     async with pool.acquire() as conn:
         await audit(conn, actor=actor, actor_type="system", action="stop_placed",
                     network=network, run_id=run_id, order_id=stop_id,
-                    payload={"parent_order_id": str(parent_id), "stop": str(stop_px),
-                             "cloid": cloid, "state": to_state, "size": str(filled)})
-    return stop_id
+                    payload={"parent_order_id": str(parent_id),
+                             "stop": str(stop_px_rounded), "cloid": cloid,
+                             "state": to_state, "size": str(filled)})
+    return StopOutcome(order_id=stop_id, created=True, state=to_state, size=filled,
+                       trigger_price=stop_px_rounded, ack=ack)
+
+
+async def ensure_stop(pool: asyncpg.Pool, order_id: UUID, *, venue: Venue,
+                      actor: str = "operator") -> dict:
+    """Recover a FILLED entry whose protective stop never rested on the venue.
+
+    The live case: the stop was rejected for an unrounded trigger price, so the
+    position stands with no venue-side protection. This re-runs the SAME placement
+    path the executor uses (`_sync_stop`) for the entry's own `filled_size`, so a
+    rejected stop gets a new attempt/cloid and a live one is reported, not duplicated.
+
+    It never opens a position and never resubmits an entry: a non-`filled` entry is
+    refused. Mainnet still needs the operator's unlock window and the kill switch
+    still blocks new orders — this is a new venue order, and neither lock is skipped
+    just because the order happens to be protective.
+    """
+    row = await pool.fetchrow(
+        """SELECT id, run_id, network, symbol, state, order_role, reduce_only,
+                  stop_price, filled_size
+             FROM orders WHERE id=$1""", order_id)
+    if row is None:
+        raise KeyError(f"no order {order_id}")
+    if row["order_role"] != "entry" or row["reduce_only"]:
+        raise ExecRefused(f"ensure_stop needs an opening entry, {order_id} is "
+                          f"{row['order_role']}{' (reduce-only)' if row['reduce_only'] else ''}")
+    if row["state"] != "filled":
+        raise ExecRefused(f"ensure_stop needs a filled entry: order {order_id} is "
+                          f"{row['state']}")
+    if not row["stop_price"]:
+        raise ExecRefused(f"order {order_id} carries no stop_price to place")
+    network = row["network"]
+    if venue.network != network:
+        raise ExecRefused(f"venue is {venue.network}, order {order_id} is {network}")
+    if network == "mainnet" and not await is_unlocked(pool, network):
+        raise ExecRefused("mainnet is locked: operator unlock required")
+    if await is_engaged(pool, network):
+        raise ExecRefused("kill_switch engaged: re-arm before placing a protective stop")
+
+    stop = await _sync_stop(pool, venue, order_id, network=network,
+                            run_id=row["run_id"], actor=actor)
+    if stop is None or stop.order_id is None:
+        raise ExecRefused(f"no stop was placed for {order_id} (nothing filled)")
+    stop_row = await pool.fetchrow(
+        """SELECT id, cloid, state, size, price, venue_oid, reject_reason, attempt
+             FROM orders WHERE id=$1""", stop.order_id)
+    out = {
+        "parent_order_id": str(order_id),
+        "stop_order_id": str(stop.order_id),
+        "created": stop.created,
+        "state": stop_row["state"],
+        "size": str(stop_row["size"]),
+        "trigger_price": str(stop_row["price"]) if stop_row["price"] is not None else None,
+        "cloid": stop_row["cloid"],
+        "venue_oid": stop_row["venue_oid"],
+        "reject_reason": stop_row["reject_reason"],
+        "attempt": stop_row["attempt"],
+        "ack": ({"accepted": stop.ack.accepted, "resting": stop.ack.resting,
+                 "filled": str(stop.ack.filled_size),
+                 "avg_price": str(stop.ack.avg_price) if stop.ack.avg_price is not None
+                 else None,
+                 "reject_reason": stop.ack.reject_reason,
+                 "ack_ts": stop.ack.ack_ts.isoformat()}
+                if stop.ack is not None else None),
+    }
+    async with pool.acquire() as conn:
+        await audit(conn, actor=actor, actor_type="operator", action="stop_ensured",
+                    network=network, run_id=row["run_id"], order_id=stop.order_id,
+                    payload={"parent_order_id": str(order_id), "created": stop.created,
+                             "state": out["state"], "trigger": out["trigger_price"],
+                             "size": out["size"], "cloid": out["cloid"]})
+    return out
 
 
 async def execute_after_pass(pool: asyncpg.Pool, intent: OrderIntent) -> ExecResult:
@@ -792,11 +903,31 @@ async def _main_async() -> None:
 
     from app.db import init_db
 
-    ap = argparse.ArgumentParser(description="Execute one approved intent")
-    ap.add_argument("--intent-id", required=True)
+    ap = argparse.ArgumentParser(
+        description="Execute one approved intent, or restore a filled entry's stop")
+    target = ap.add_mutually_exclusive_group(required=True)
+    target.add_argument("--intent-id")
+    target.add_argument("--ensure-stop", metavar="ORDER_ID",
+                        help="verify/create the reduce-only stop for a FILLED entry")
+    ap.add_argument("--actor", default="operator")
     args = ap.parse_args()
     pools = await init_db()
     try:
+        if args.ensure_stop:
+            order_id = UUID(args.ensure_stop)
+            network = await pools.fetchval("SELECT network FROM orders WHERE id=$1", order_id)
+            if network is None:
+                raise SystemExit(f"no order {order_id}")
+            if network != settings.network:
+                raise SystemExit(f"order is {network}, executor is {settings.network}; "
+                                 "switch network first")
+            venue = build_venue(network, read_only=False)
+            try:
+                out = await ensure_stop(pools, order_id, venue=venue, actor=args.actor)
+            finally:
+                await venue.aclose()
+            print(json.dumps(out, indent=2))
+            return
         result = await execute_approved(pools, UUID(args.intent_id))
         print(json.dumps(
             {"status": result.status, "order_id": str(result.order_id) if result.order_id
@@ -819,5 +950,5 @@ if __name__ == "__main__":
     main()
 
 
-__all__ = ["ExecRefused", "ExecResult", "execute_approved", "execute_after_pass",
-           "find_run_for_intent", "ingest_order"]
+__all__ = ["ExecRefused", "ExecResult", "StopOutcome", "ensure_stop", "execute_approved",
+           "execute_after_pass", "find_run_for_intent", "ingest_order"]
