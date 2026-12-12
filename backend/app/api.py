@@ -17,7 +17,7 @@ from uuid import UUID
 from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from app import datahealth, tools
+from app import api_c5, datahealth, tools
 from app.config import settings
 from app.db import init_db
 from app.exec import api as exec_api
@@ -67,6 +67,7 @@ async def _kill_cancel_pass(pool) -> None:
 
 app = FastAPI(title="perp-desk", lifespan=lifespan)
 app.include_router(exec_api.router)
+app.include_router(api_c5.router)
 
 
 def _pool():

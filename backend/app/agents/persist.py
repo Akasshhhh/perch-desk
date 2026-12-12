@@ -17,12 +17,16 @@ def _j(v: Any) -> str:
 
 
 async def insert_run(pool: asyncpg.Pool, *, as_of, symbol: str, network: str,
-                     model_profile: str) -> UUID:
+                     model_profile: str, run_id: UUID | None = None,
+                     status: str = "running") -> UUID:
+    """Insert the run row. `run_id`/`status` are optional so a caller that must
+    return the id before the pipeline starts (the API) can pre-create it."""
     async with pool.acquire() as conn:
         return await conn.fetchval(
-            """INSERT INTO runs (as_of, symbol, network, model_profile, status)
-               VALUES ($1, $2, $3, $4, 'running') RETURNING id""",
-            as_of, symbol, network, model_profile)
+            """INSERT INTO runs (id, as_of, symbol, network, model_profile, status)
+               VALUES (coalesce($5, gen_random_uuid()), $1, $2, $3, $4, $6)
+               RETURNING id""",
+            as_of, symbol, network, model_profile, run_id, status)
 
 
 async def finish_run(pool: asyncpg.Pool, run_id: UUID, *, status: str,

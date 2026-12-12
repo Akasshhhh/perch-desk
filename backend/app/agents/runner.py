@@ -54,15 +54,22 @@ async def gather_data(pool: asyncpg.Pool, symbol: str, as_of: datetime,
 
 async def run_one(pool: asyncpg.Pool, symbol: str, as_of: datetime,
                   profile: str = "free", providers: ProviderSet | None = None,
-                  budget: Budget | None = None, cfg: dict | None = None) -> RunOutcome:
+                  budget: Budget | None = None, cfg: dict | None = None,
+                  run_id: UUID | None = None) -> RunOutcome:
+    """One run. `run_id` lets a caller that already created the row (the API's
+    background run) reuse it instead of inserting a second one."""
     cfg = cfg if cfg is not None else load_models_config()
     if providers is None or budget is None:
         p, b = build_providers(cfg)
         providers, budget = providers or p, budget or b
     # Apply the run's profile to provider resolution (config per-role overrides win).
     providers.default_profile = profile if profile in providers.base else "free"
-    run_id = await persist.insert_run(
-        pool, as_of=as_of, symbol=symbol, network=settings.network, model_profile=profile)
+    if run_id is None:
+        run_id = await persist.insert_run(
+            pool, as_of=as_of, symbol=symbol, network=settings.network,
+            model_profile=profile)
+    else:
+        await pool.execute("UPDATE runs SET status='running' WHERE id=$1", run_id)
     status: str = "failed"
     error: str | None = None
     intent_id: UUID | None = None
