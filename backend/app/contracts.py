@@ -87,7 +87,7 @@ class ChopScore(BaseModel):
     range_pct: Decimal
     funding_flips: int
     components: dict[str, float]
-    formula_version: str = "v1"
+    formula_version: str = "v2"
 
 
 class GateCheck(BaseModel):

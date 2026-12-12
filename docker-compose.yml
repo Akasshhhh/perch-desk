@@ -30,6 +30,11 @@ services:
       # Demo defaults so `docker compose up` can sign in with no .env. Change both.
       OPERATOR_PASSWORD: ${OPERATOR_PASSWORD:-change-me}
       APP_SECRET: ${APP_SECRET:-change-me}
+      # In-container, host Ollama is not "localhost". Override the .env value so
+      # `docker compose up` works on paper + free with no extra setup.
+      FREE_LLM_BASE_URL: ${FREE_LLM_BASE_URL_IN_DOCKER:-http://host.docker.internal:11434/v1}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "8000:8000"
     depends_on:
@@ -43,6 +48,11 @@ services:
       API_BASE_URL: http://api:8000
       OPERATOR_PASSWORD: ${OPERATOR_PASSWORD:-change-me}
       APP_SECRET: ${APP_SECRET:-change-me}
+      # In-container, host Ollama is not "localhost". Override the .env value so
+      # `docker compose up` works on paper + free with no extra setup.
+      FREE_LLM_BASE_URL: ${FREE_LLM_BASE_URL_IN_DOCKER:-http://host.docker.internal:11434/v1}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "3000:3000"
     depends_on:

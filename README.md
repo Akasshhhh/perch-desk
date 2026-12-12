@@ -16,7 +16,11 @@ nothing reaches a venue without an operator approval ticket.
 git clone <repo> && cd <repo>
 cp .env.example .env           # defaults are paper + free; no key needed
 docker compose up --build
+make demo-data                 # 30d candles/funding + news + health (fresh DB)
 ```
+
+`make demo-data` runs the C1 backfill inside the api container. Until it finishes,
+runs have no market rows and the gate's freshness check has nothing to read.
 
 Then open <http://localhost:3000> and sign in with the demo operator password
 `change-me` (`OPERATOR_PASSWORD` in `.env`). That password is the single operator
@@ -30,9 +34,11 @@ cookie holding an HMAC of it, and never appears in client JS or `NEXT_PUBLIC_*`.
 | postgres | `localhost:5432` (`desk/desk`) |
 
 A `free` run needs a model endpoint. The default is a local Ollama
-(`FREE_LLM_BASE_URL=http://localhost:11434/v1`, `FREE_LLM_MODEL=qwen2.5:7b`); run
-`ollama serve` and `ollama pull qwen2.5:7b`, or point `FREE_LLM_*` at any
-OpenAI-compatible endpoint. Without one, a run ends `failed` with the provider
+(`FREE_LLM_MODEL=qwen2.5:7b`); run `ollama serve` and `ollama pull qwen2.5:7b`.
+Inside Docker the compose file points `FREE_LLM_BASE_URL` at
+`http://host.docker.internal:11434/v1` (with a `host-gateway` mapping for Linux), so
+the container can reach your host Ollama; override
+`FREE_LLM_BASE_URL_IN_DOCKER` if Ollama runs elsewhere. Without one, a run ends `failed` with the provider
 error shown on the run page — the rest of the desk still works.
 
 ### Without Docker
@@ -41,7 +47,9 @@ error shown on the run page — the rest of the desk still works.
 # backend
 cd backend && python -m venv .venv && source .venv/bin/activate
 pip install -e '.[dev]'
-python -m app.market.backfill --days 30 --symbols BTC,ETH,SOL   # or: make backfill
+python -m app.backfill --days 30 --symbols BTC,ETH,SOL   # or: make backfill
+python -m app.news
+python -m app.datahealth
 uvicorn app.api:app --port 8000
 
 # web (second terminal)

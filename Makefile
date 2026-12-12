@@ -1,7 +1,8 @@
 .PHONY: up down logs test eval backfill kill fmt lint
 
 # Override for a venv: `make eval PY=backend/.venv/bin/python`
-PY ?= python
+PY ?= backend/.venv/bin/python
+BPY ?= .venv/bin/python
 
 up:
 	docker compose up --build
@@ -13,7 +14,7 @@ logs:
 	docker compose logs -f api web
 
 test:
-	cd backend && $(PY) -m pytest -q
+	cd backend && $(BPY) -m pytest -q
 	cd frontend && npm test -- --runInBand
 
 eval:
@@ -21,7 +22,13 @@ eval:
 	$(PY) -m evals.run --profile paid
 
 backfill:
-	cd backend && python -m app.backfill --days 30 --symbols BTC,ETH,SOL
+	cd backend && $(BPY) -m app.backfill --days 30 --symbols BTC,ETH,SOL
+
+# Fresh-clone demo prep: history + news + health, inside the api container.
+demo-data:
+	docker compose exec api python -m app.backfill --days 30 --symbols BTC,ETH,SOL
+	docker compose exec api python -m app.news
+	docker compose exec api python -m app.datahealth
 
 # Operator kill from the CLI. `OPERATOR_PASSWORD` is REQUIRED when the API has one
 # configured: without the header the route answers 401 and `-f` makes this fail, by
@@ -34,10 +41,10 @@ kill:
 
 # Operator-only: also cancel open orders on the venue (paper: local state).
 kill-hard:
-	cd backend && python -m app.risk.kill --engage --apply --reason "operator halt"
+	cd backend && $(BPY) -m app.risk.kill --engage --apply --reason "operator halt"
 
 reconcile:
-	cd backend && python -m app.exec.reconcile   # --network testnet to target one
+	cd backend && $(BPY) -m app.exec.reconcile   # --network testnet to target one
 
 fmt:
 	cd backend && ruff format .
