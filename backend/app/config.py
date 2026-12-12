@@ -1,5 +1,10 @@
-"""App configuration. No secrets here — keys arrive via env in later slices."""
+"""App configuration. No secrets here — keys arrive via env, loaded from .env."""
+from dotenv import load_dotenv
 from pydantic_settings import BaseSettings
+
+# Load .env before Settings and the provider adapters read os.environ.
+# override=False keeps real shell/CI env winning over the file.
+load_dotenv(override=False)
 
 
 class Settings(BaseSettings):
