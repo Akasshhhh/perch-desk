@@ -9,6 +9,7 @@ const ALLOW: Record<string, string> = {
   network: "/api/network",
   "mainnet/unlock": "/api/mainnet/unlock",
   "mainnet/lock": "/api/mainnet/lock",
+  "chat/confirm": "/api/chat/confirm",
 };
 
 export async function POST(

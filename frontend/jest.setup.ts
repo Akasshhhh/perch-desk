@@ -1,4 +1,13 @@
 import "@testing-library/jest-dom";
+import { TextDecoder, TextEncoder } from "node:util";
+
+// jsdom ships neither; the chat panel decodes an SSE byte stream.
+if (typeof globalThis.TextDecoder === "undefined") {
+  globalThis.TextDecoder = TextDecoder as unknown as typeof globalThis.TextDecoder;
+}
+if (typeof globalThis.TextEncoder === "undefined") {
+  globalThis.TextEncoder = TextEncoder as unknown as typeof globalThis.TextEncoder;
+}
 
 // JSDOM has no EventSource; client components must degrade (disconnected state)
 // rather than throw when a stream cannot be opened.

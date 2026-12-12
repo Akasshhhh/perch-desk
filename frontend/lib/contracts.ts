@@ -243,3 +243,65 @@ export interface History {
     checked_at: string;
   };
 }
+
+// --- C6 chat copilot ---------------------------------------------------------
+
+export interface ChatSource {
+  kind:
+    | "run"
+    | "intent"
+    | "verdict"
+    | "decision"
+    | "position"
+    | "order"
+    | "fill"
+    | "market"
+    | "news"
+    | "config"
+    | "audit"
+    | "latency";
+  id: string;
+  ts: string | null;
+  label: string;
+}
+
+/** Exactly what the confirm card shows. A typed "yes" is never a confirm. */
+export interface ConfirmSummary {
+  action: "start_run" | "cut_position" | "kill_all" | string;
+  network: Network;
+  symbol?: string;
+  model_profile?: string;
+  fraction?: string;
+  position_size?: string;
+  side?: string;
+  reduce_only?: boolean;
+  notional_estimate_usd?: string;
+  effects?: string;
+  gate_checks: string[];
+  ttl_seconds?: number;
+}
+
+export interface ChatConfirm {
+  confirm_id: string;
+  action: string;
+  summary: ConfirmSummary;
+  expires_at: string;
+}
+
+export interface ChatTurn {
+  turn_id: number | null;
+  answer: string;
+  sources: ChatSource[];
+  tool_calls: { name: string; args: Record<string, unknown>; rows?: number }[];
+  confirm: ChatConfirm | null;
+  refusal: string | null;
+  data_missing: string[];
+  profile: string;
+  model: string;
+  usage: {
+    tokens_in: number;
+    tokens_out: number;
+    cost_usd: number;
+    latency_ms: number;
+  };
+}

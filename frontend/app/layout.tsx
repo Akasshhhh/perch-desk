@@ -6,6 +6,7 @@ import type { AppState } from "@/lib/contracts";
 import { SystemBar } from "@/components/SystemBar";
 import { KillSwitch } from "@/components/KillSwitch";
 import { LogoutButton } from "@/components/LogoutButton";
+import { ChatPanel } from "@/components/ChatPanel";
 
 export const metadata: Metadata = {
   title: "Perp Desk",
@@ -40,6 +41,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
           <LogoutButton />
         </nav>
         <main>{children}</main>
+        <ChatPanel />
         <footer className="footer muted">
           Paper by default · every order passes the deterministic gate · times in UTC
         </footer>
