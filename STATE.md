@@ -5,12 +5,12 @@
 
 ## Current Focus
 
-C3 complete and verified. Next: **C4** — execution on testnet/mainnet/paper.
+C4 **implementation** complete and independently reviewed (paper + read-only testnet proven). Next: the supervised **testnet round trip** — awaiting explicit operator authorization.
 
 ## Next Command
 
 ```
-/slice C4
+Authorize venue-ops testnet round trip: small BTC order with venue stop -> partial close -> kill switch -> restart reconcile
 ```
 
 ## Done
@@ -22,6 +22,7 @@ C3 complete and verified. Next: **C4** — execution on testnet/mainnet/paper.
 - [x] **C1 market data** — verified: 30d backfill BTC/ETH/SOL 720 candles + 720 funding each, rerun identical counts, 0 duplicate keys, max gap 1h; `pytest -q` 15 passed; `ruff check .` clean; live as-of-yesterday-12:00UTC query over candles/funding/news leaked 0 rows; WS smoke 9 subscriptions 0 errors; news 30 ingested, rerun 0 new.
 - [x] **C2 agent pipeline** — verified offline: `pytest -q` **33 passed** (18 new), ruff clean; fake-provider BTC/ETH/SOL runs all `completed` with intent or no-trade, 14 `agent_outputs` per run with per-stage model/tokens/cost; chop score v1 persisted with components (BTC 100.0 = clamped: funding_z 1.18, 24h range 21.3%, 13 flips/7d); backdated run `--as-of 2026-12-04T12:00Z` correctly stamps runs + chop_scores; budget + repair/retry paths tested. **LIVE free+paid runs pending keys/Ollama — not claimed.**
 - [x] **C3 risk gate + kill switch** — verified: `pytest -q` **56 passed** (23 new), ruff clean; e2e fake run → intent → gate verdict pass 12/12 checks → approval `pending`; kill round trip with API **stopped**: engage → intent rejected `kill_switch: engaged for network paper`, no ticket → re-arm → next run passes; `UPDATE`/`DELETE` on `audit_log` raise (append-only trigger, re-proven live); mainnet config stricter on all 7 numeric keys + `locked: true`; operator `edit` to $999,999 re-gates → reject, ticket stays pending.
+- [x] **C4 execution (implementation)** — verified: `pytest -q` **123 passed**, ruff clean; two independent SubQ reviews (plan audit + code review) and two fix rounds; paper e2e: entry `filled` (gated notional 499.96 ≤ 500), reduce-only stop sized exactly to filled size, positions updated transactionally, latency sample, full `order_events` chain; atomic approval claim + one-live-entry DB index; re-gate immediately before submit; cloid idempotency + attempt rotation + deferred-vs-unknown recovery; single fill ledger (venue tids supersede the ack aggregate); kill cancel ingests fills first; operator password on kill/approve/network/unlock (503 when unset); mainnet refuses with zero keys; testnet read-only account 500 USDC, 0 orders, 0 positions; `docker build backend` succeeds. **No live venue order placed.**
 
 ## Requirements checklist
 
@@ -57,17 +58,17 @@ C3 complete and verified. Next: **C4** — execution on testnet/mainnet/paper.
 - [x] Test: no agent/chat output can break a limit — operator `edit` to $999,999 re-gates → reject; `gate()` has no limits parameter (asserted)
 
 ### C4 — Execution (testnet/mainnet/paper)
-- [ ] One venue interface, three targets
-- [ ] Network switch (operator-only), separate keys/limits/records
-- [ ] Mainnet locked by default; operator unlock -> approval + tighter limits
-- [ ] Persisted order state machine
-- [ ] `cloid` idempotency; timeout retry safe
-- [ ] Restart reconciliation reports diffs
-- [ ] Tick/lot/min-notional/nonce handling
-- [ ] Reduce-only trigger stops resting on venue
-- [ ] Latency p50/p95 stored and reported
-- [ ] Testnet: open with stop, partial close, kill switch, restart reconciled
-- [ ] Mainnet profile: reads account, refuses to trade while locked
+- [x] One venue interface, three targets — `app/exec/venue.py`: `PaperVenue`, `HyperliquidVenue` (testnet/mainnet)
+- [x] Network switch (operator-only), separate keys/limits/records — `/api/network` + `x-operator-password`; keys namespaced, both key sets present → fail closed
+- [x] Mainnet locked by default; operator unlock -> approval + tighter limits — `network_unlocks` TTL (60 min) read by gate check 2; `/api/mainnet/lock` closes windows
+- [x] Persisted order state machine — `app/exec/orders.py`, transactional transition + event, append-only `order_events`
+- [x] `cloid` idempotency; timeout retry safe — stable cloid, attempt rotation only after terminal, deferred on lookup failure, never double-submits
+- [x] Restart reconciliation reports diffs — `python -m app.exec.reconcile --network`; `reconciliations` row, never overwrites
+- [x] Tick/lot/min-notional/nonce handling — 5 sig figs, `6-szDecimals` decimals, floor then min-notional re-check, per-symbol lock
+- [x] Reduce-only trigger stops resting on venue — separate `order_role='stop'` row, own cloid, parent link, sized to filled
+- [x] Latency p50/p95 stored and reported — `latency_samples` + `GET /api/exec/latency`; honest percentiles need intra-hour live runs
+- [ ] Testnet: open with stop, partial close, kill switch, restart reconciled — **PENDING explicit authorization; no live order placed yet**
+- [ ] Mainnet profile: reads account, refuses to trade while locked — refuse-while-locked proven with zero keys; account read pending a mainnet key
 
 ### C5 — Web app
 - [ ] Next.js App Router + TypeScript + SSE
@@ -126,6 +127,12 @@ C3 complete and verified. Next: **C4** — execution on testnet/mainnet/paper.
 15. Gate freshness reads mark/ctx snapshots; hour-truncated `as_of` can hide intra-hour marks (F7). Run the live WS feed (or align marks) for gate-passing demo runs.
 16. Testnet account balance is 0.0 — fund via faucet before C4 order tests. No testnet order has been placed.
 17. Test-discovered fixes landed: `.env` loading, `--profile paid` resolution, 300s LLM timeout, typed run errors, real OpenRouter costs, strict JSON schemas, error-fed repair. See the test report.
+18. C4: no periodic caller for `ingest_order` yet — a resting/partial order's stop is placed/resized only when a worker or operator invokes it. Wire into the C5 poll loop.
+19. C4: `fills_by_cloid` depends on the `user_fills` window; replay is safe (`tid` dedupe) but an old fill outside the window can be missed.
+20. C4: a market IOC priced at the gate mark may not cross on a moving book and expires — direct consequence of the gated-notional ceiling.
+21. C4: `settings.network` is process-global — run a single uvicorn worker (or move to a DB row) before scaling out; `/api/network` untested under concurrency.
+22. C4: operator auth is one shared password (no per-user roles/sessions) until C5; unlock is app-level (DB row + password), not an HSM boundary.
+23. C4: kill pass places a protective reduce-only stop after cancelling — intentional; on testnet it is a real venue write only with `--apply`.
 
 ## Decisions This Session
 
