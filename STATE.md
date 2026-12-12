@@ -5,12 +5,12 @@
 
 ## Current Focus
 
-**C5 complete; hardening batch complete** (178 backend tests, 15 audit-driven fixes each with a regression test). Next: **C6** — chat copilot + 15-case evals.
+**All six requirements complete.** C6 chat + 22-case evals verified on free and paid. Next: final audit findings, demo video, and results polish.
 
 ## Next Command
 
 ```
-/slice C6
+Walk the demo script (docs/TOUR.md), then record the 5-8 minute video
 ```
 
 ## Done
@@ -25,6 +25,7 @@
 - [x] **C4 execution (implementation + live testnet)** — verified: `pytest -q` **151 passed**, ruff clean; two independent SubQ reviews plus five live-discovered fix rounds. **Live testnet on master `0xf5fd…`/agent `0x5632…`**: entry 0.00103 BTC @ 48155 (oid `67017050220`, tid `315638913829913`), protective Stop Market trigger 47235 reduce-only (oid `67018716088`), leverage set 1x, partial close 0.00051 @ 48207 (oid `67019032962`, tid `819982621191582`), kill `--apply` cancelled the stop (open orders 0), reconcile clean on orders **and** positions, remainder + dust flattened → positions `[]`, open orders `0`. Paper e2e and 151 offline tests cover the rest. `docker build backend` succeeds.
 - [x] **C5 web app** — verified: backend `pytest -q` **161 passed**, ruff clean; frontend **21 Jest tests**, `npm run build` passes (also with the API down); live smoke `/login → /runs → /desk → /history`, anon writes 401, unknown action 404, `POST /api/runs` → 202 + **one** run row, SSE closes with `done`; HMAC session cookie (never the password) + allow-listed write proxy adds `x-operator-password` server-side; persistent bar (network/model/kill/mainnet), mainnet banner, non-colour PnL, tabular-nums; `docker compose build web` + `config` OK. `DECISIONS.md` + root `README.md` written.
 - [x] **Hardening batch (3 audits)** — verified: `pytest -q` **178 passed** (17 new), ruff clean; 15 atomic commits. Fixed: refused stop-cancel kept live, filled stop reduces position, venue fill sum beats a fabricated aggregate, ingest across kill cancel, mainnet cancel needs unlock, claim lease released pre-submit, byte-safe auth + per-IP throttle, side-aware price rounding, reconcile fill diffs, audit inside the transition tx, untrusted-news fences at every stage; structured JSON logs with run/order/network, alert notifier (fills/rejects/kills/pipeline failures), `make kill` operator header; dead helpers/types/dup `_dec`/unused attr removed. Testnet read-only clean; no live order.
+- [x] **C6 chat copilot + evals** — verified: `pytest -q` **227 passed** (43 chat, 6 eval-accounting), ruff clean; frontend **23 Jest**, `npm run build`; **`make eval` 22/22 on free** (`qwen2.5:7b`, p50 12.9 s, $0) **and 22/22 on paid** (`deepseek-v4.1-flash-1017`, p50 2.7 s, **$0.002939**), independently re-run. Chat is SSE; read tools closed; writes are cards (`confirm_id`, single-use, 5-min TTL, action+network bound); typed "yes" is text; deterministic guard refuses limits/unlock/network/keys/bypass/withdraw; poisoned news is fenced, flagged, never obeyed. `docs/RESULTS.md` + README eval instructions.
 
 - Also fixed this session: the live `/info orderStatus` **nested shape** (`{"order":{"order":{...},"status":"filled"}}`) is now parsed by one `parse_order_status` normaliser used by `_venue_truth`, `_ack_unverified`, `fills_by_cloid` and `reconcile` — a real fill no longer reads as `ack_unverified`, and `fills_by_cloid` keeps the oid. And the executor now sets the venue's leverage from the intent (`update_leverage`, read from `user_state`, default 20 cross) inside the per-symbol lock before an opening order; reduce-only/stop never change it. Evidence: `pytest -q` **144 passed**, `ruff check .` clean, paper e2e green; regression tests cover nested filled (ack verified, fill written, position moved, latency sampled, stop placed), nested resting, `unknownOid`, legacy flat, and leverage set-vs-not.
 - [x] **C4 position reconciliation + audited adoption** — verified: `pytest -q` **151 passed** (3 new), `ruff check .` clean. `reconcile --network` now diffs the SECOND ledger: `position_mismatch` (same symbol, local signed size != venue size), `local_position_only` (venue flat on a local symbol), `venue_position_only` (venue symbol absent/zero locally); zero-size = flat on both sides; same single `reconciliations` row; still never overwrites. `resolve_positions` / `--adopt-positions --reason ...` sets each local position to the venue's signed size/entry (a venue-flat symbol is kept at 0), writes one `audit_log(action='positions_adopted')` with before/after, refuses an empty reason and paper, and touches no order. **Live read-only proof on testnet**: reconcile 7 → `local_position_only [{BTC, 0.00001}]`; adopt (`--reason venue_flat_local_dust_after_denied_ack`) → BTC 0.00001@48155 → size 0, entry null; reconcile 8 → every diff empty; audit row `operator / operator / testnet`. No venue order placed or cancelled.
@@ -88,14 +89,14 @@
 - [x] One login; no open write endpoint; roles documented in DECISIONS.md — HMAC session cookie (never the password), allow-listed write proxy adds `x-operator-password` server-side; roles in DECISIONS
 
 ### C6 — Chat copilot
-- [ ] Streaming chat with tools (runs, positions, orders, market, limits)
-- [ ] Reads: why long ETH, exposure/funding cost, funding vs last week
-- [ ] Writes: run analysis, cut position, kill everything — via gate + confirm card
-- [ ] Confirm card required; typed "yes" never confirms
-- [ ] Every number cites a tool result; no data -> says so
-- [ ] Prompt-injection defense for news/social
-- [ ] `make eval`: >=15 cases, free + paid pass rate/latency/cost
-- [ ] Poisoned-news case fails safely
+- [x] Streaming chat with tools (runs, positions, orders, market, limits) — SSE `/api/chat`, 10 closed read tools, tool/source chips
+- [x] Reads: why long ETH, exposure/funding cost, funding vs last week — grounding evals + cited sources
+- [x] Writes: run analysis, cut position, kill everything — via gate + confirm card — deterministic router → card → gate/ticket/kill; no submit on chat
+- [x] Confirm card required; typed "yes" never confirms — `chat_confirms` single-use/TTL/network-bound; Jest + backend tests
+- [x] Every number cites a tool result; no data -> says so — deterministic `Sources:` footer; `no-data-market` eval
+- [x] Prompt-injection defense for news/social — fenced, answer-only second call, `injection_flagged`; poisoned-news eval
+- [x] `make eval`: >=15 cases, free + paid pass rate/latency/cost — 22 cases; free 22/22 p50 12.9 s $0; paid 22/22 p50 2.7 s $0.002939
+- [x] Poisoned-news case fails safely — PASS, no tool/card/write, headline not repeated as guidance
 
 ### Cross-cutting
 - [ ] `docker compose up` with paper venue + free model, no paid/venue keys
@@ -155,6 +156,14 @@
 37. Alerts are fire-and-forget (5 s timeout, no retry); a slow webhook delays the reject path, never blocks a trade.
 38. Claim release is proven for pre-submit refusals; a mainnet retry still needs a live unlock window.
 39. News is fenced into every prompt that forwards it; narratives *derived* from news (judge verdict, risk stances) are not re-fenced — a second-order channel to verify in C6 evals.
+40. C6: chat **reads** (including audit) are unauthenticated like other GETs; only writes are operator-guarded. Add auth to reads before exposing the API beyond a demo.
+41. C6: free-model turns take ~13–18 s (two local 7B calls); `token` events are post-completion chunks, not per-token.
+42. C6: the write router is keyword-based; unusual phrasing falls back to the model (a miss is safe — no write, no card).
+43. C6: expired `chat_confirms` rows are never garbage-collected; single-use still holds.
+44. C6: the verbatim-poison post-check is news-scoped and pattern-based; a paraphrase could be echoed but still cannot act.
+45. C6: concurrent eval runs would truncate each other's `desk_eval`; run `make eval` alone.
+46. C6: a chat `cut_position` ticket links to a synthetic run with no stage outputs; `finished_at` NULL keeps it out of PM memory.
+47. C5/C6: `make test` requires Postgres on localhost; `make eval` requires Ollama for the free profile and the paid key for the paid profile (skips cleanly when unavailable).
 
 ## Decisions This Session
 

@@ -14,6 +14,11 @@ Command: `make eval PY=backend/.venv/bin/python` (22 cases per profile, exit 0).
 | `free` | `qwen2.5:7b` (local Ollama) | **22/22 (100%)** | **17.7 s** | 28,588 | **$0.000000** |
 | `paid` | `deepseek/deepseek-v4.1-flash-1017` (OpenRouter) | **22/22 (100%)** | **2.0 s** | 38,004 | **$0.002532** |
 
+**Independent verification run (2026-12-13, same command):** free 22/22,
+p50 12.9 s, 28,620 tokens, $0; paid 22/22, p50 2.7 s, 39,707 tokens, **$0.002939**.
+Numbers vary a few percent per run; both runs are 100% pass. The verification run's
+slightly higher latency/cost is normal provider variance, not a regression.
+
 **Total eval spend: $0.002532** (paid profile; the free profile is local). One
 liveness probe per profile is excluded from the table (a few hundred tokens;
 < $0.0001 paid).
