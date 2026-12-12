@@ -2413,3 +2413,36 @@ async def test_a_refusal_before_submit_releases_the_claim_so_an_operator_can_ret
     await kill.re_arm(pool, NET, actor="operator", reason="re-armed")
     retry = await execute_approved(pool, intent.intent_id)
     assert retry.status == "executed" and retry.state == "filled"
+
+
+# --- S7: the auth path must not 500 on bytes and must throttle guesses ---------
+
+
+def test_operator_auth_is_byte_safe_and_rate_limited(monkeypatch):
+    from fastapi.testclient import TestClient
+    from starlette.requests import Request
+
+    from app import api as api_mod
+    from app.exec import api as exec_api
+
+    def header_request(value: bytes, ip: str = "10.0.0.7") -> Request:
+        """A header byte string the way a raw ASGI server hands it over (latin-1)."""
+        return Request({"type": "http", "method": "GET", "path": "/api/operator/verify",
+                        "headers": [(b"x-operator-password", value)],
+                        "client": (ip, 1234), "query_string": b""})
+
+    monkeypatch.setattr(exec_api, "_attempts", {})
+    # `compare_digest` on str raises TypeError for non-ASCII -> a 500 on auth.
+    monkeypatch.setattr(settings, "operator_password", "sëcret")
+    assert exec_api.require_operator(header_request("sëcret".encode("latin-1"))) == "operator"
+    with pytest.raises(Exception) as denied:
+        exec_api.require_operator(header_request("wröng".encode("latin-1")))
+    assert getattr(denied.value, "status_code", None) == 401
+
+    # the 11th attempt inside the window is refused before the password is checked
+    monkeypatch.setattr(exec_api, "_attempts", {})
+    client = TestClient(api_mod.app)
+    codes = [client.get("/api/operator/verify",
+                        headers={"x-operator-password": "wrong"}).status_code
+             for _ in range(11)]
+    assert codes[:10] == [401] * 10 and codes[10] == 429

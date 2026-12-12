@@ -74,3 +74,14 @@ async def pool():
         await conn.execute(TRUNCATE)
     yield p
     await p.close()
+
+
+@pytest.fixture(autouse=True)
+def _reset_operator_auth_limits():
+    """The operator-auth throttle is process-global; a suite run is more than 10
+    attempts, so every test starts from a clean window."""
+    from app.exec.api import _attempts
+
+    _attempts.clear()
+    yield
+    _attempts.clear()

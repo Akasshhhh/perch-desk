@@ -10,6 +10,7 @@ the network or unlock mainnet (risk-gate-invariants).
 * GET  /api/positions        — positions for the active network
 """
 import secrets
+import time
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -24,6 +25,29 @@ from app.risk.audit import audit
 router = APIRouter(prefix="/api")
 
 MAINNET = "mainnet"
+
+# Operator auth is a shared password on a write surface: throttle the guesses. In
+# memory only (no dependency, no table) — the API runs one worker (settings.network
+# is process-global too, see STATE watch #21).
+AUTH_LIMIT = 10
+AUTH_WINDOW_S = 60.0
+_attempts: dict[str, list[float]] = {}
+
+
+def _rate_limited(key: str) -> bool:
+    """True when `key` already spent its attempts inside the window.
+
+    # ponytail: one dict, never pruned by size — fine for a single-tenant desk; add
+    # eviction if this ever faces the open internet.
+    """
+    now = time.monotonic()
+    hits = [t for t in _attempts.get(key, []) if now - t < AUTH_WINDOW_S]
+    if len(hits) >= AUTH_LIMIT:
+        _attempts[key] = hits
+        return True
+    hits.append(now)
+    _attempts[key] = hits
+    return False
 
 
 class NetworkBody(BaseModel):
@@ -43,8 +67,12 @@ def require_operator(request: Request) -> str:
     expected = settings.operator_password
     if not expected:
         raise HTTPException(503, "OPERATOR_PASSWORD is not configured; operator surface disabled")
+    if _rate_limited(request.client.host if request.client else "unknown"):
+        raise HTTPException(429, "too many operator auth attempts; retry in a minute")
     given = request.headers.get("x-operator-password", "")
-    if not secrets.compare_digest(given, expected):
+    # str vs str raises `TypeError: comparing strings with non-ASCII characters is
+    # not supported` — one non-ASCII header byte was a 500 on the auth path. Bytes.
+    if not secrets.compare_digest(given.encode(), expected.encode()):
         raise HTTPException(401, "operator password required")
     return "operator"
 
