@@ -43,9 +43,9 @@ C3 complete and verified. Next: **C4** — execution on testnet/mainnet/paper.
 - [x] 3-stance risk debate — aggressive/neutral/conservative persisted per run
 - [x] PM with scored past-decision memory (fees + funding) — `940b3a9` + `pm_memory` view
 - [x] Config-driven free + paid providers, per-role overrides — `config/models.yaml`, env-indirect keys only
-- [~] Free-model full run; schema repair/retry; weak tool calling handled — mechanism proven offline (FakeProvider weak-JSON mode + `httpx.MockTransport`, 33 tests); **live free+paid runs pending FREE_LLM/PAID_LLM keys or Ollama**
-- [x] Per-run token/cost budget + spend recorded — clean `budget_exceeded` path tested; `runs.tokens_in/out`, `cost_usd` populated
-- [~] Test: BTC run on free and paid ends in intent or explicit no-trade — fake-provider runs pass; live-tier runs pending keys
+- [x] Free-model full run; schema repair/retry; weak tool calling handled — **live 2026-12-12**: free BTC run completed `no_trade` on 9 stages of `qwen2.5:7b`; paid BTC/ETH/SOL completed `no_trade` on `deepseek/deepseek-v4.1-flash-1017` after strict-schema + error-fed repair fixes (see `docs/TEST-REPORT-2026-12-12.md`)
+- [x] Per-run token/cost budget + spend recorded — clean `budget_exceeded` path tested; costs corrected to real OpenRouter rates (a $0.002 run no longer bills $19)
+- [x] Test: BTC run on free and paid ends in intent or explicit no-trade — live free and paid BTC runs both ended in explicit `no_trade`; fake-provider intent path still covers the order branch
 
 ### C3 — Risk gate and kill switch
 - [x] Deterministic gate, zero LLM — `app/risk/gate.py`, 12 checks, no model import anywhere under `app/risk/`
@@ -122,6 +122,10 @@ C3 complete and verified. Next: **C4** — execution on testnet/mainnet/paper.
 11. Kill switch records the `flatten` flag now; C4's execution layer acts on it and cancels open orders.
 12. `POST /api/kill-switch`, `POST /api/approvals/{id}/decide`, `GET /api/audit` are unauthenticated until the C5 operator session lands (flagged in code comments).
 13. `positions` table added in C3 (gate reads it for caps); C4 fills it from venue state.
+14. **Chop v1 saturates at 100** (range term dominates; OI change is 0 because OI history is not backfilled) — every live run says `no_trade`. Fix chop v2 + backfill OI before relying on live intents for the demo. Details: `docs/TEST-REPORT-2026-12-12.md` F8.
+15. Gate freshness reads mark/ctx snapshots; hour-truncated `as_of` can hide intra-hour marks (F7). Run the live WS feed (or align marks) for gate-passing demo runs.
+16. Testnet account balance is 0.0 — fund via faucet before C4 order tests. No testnet order has been placed.
+17. Test-discovered fixes landed: `.env` loading, `--profile paid` resolution, 300s LLM timeout, typed run errors, real OpenRouter costs, strict JSON schemas, error-fed repair. See the test report.
 
 ## Decisions This Session
 
