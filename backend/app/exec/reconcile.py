@@ -2,8 +2,9 @@
 never overwrites.
 
 Every run writes one `reconciliations` row with what it saw: order diffs
-(`local_only`, `venue_only`, `state_mismatch`, `size_mismatch`) and position diffs
-(`position_mismatch`, `local_position_only`, `venue_position_only`). An operator
+(`local_only`, `venue_only`, `state_mismatch`, `size_mismatch`), position diffs
+(`position_mismatch`, `local_position_only`, `venue_position_only`) and fill diffs
+(`fill_mismatch`: local `filled_size` vs the venue's own fills, per order). An operator
 resolves; the executor never "fixes" a local record silently. `resolve_positions`
 is that explicit, audited path for positions.
 
@@ -65,6 +66,52 @@ async def _venue_positions(venue: Venue) -> dict[str, dict]:
     return out
 
 
+async def _venue_fills_by_key(venue: Venue) -> dict[str, Decimal] | None:
+    """Venue fills summed per oid (falling back to cloid). None when the venue has
+    no fills feed to ask (a test double, or a venue that cannot report them)."""
+    fn = getattr(venue, "fills", None)
+    if fn is None:
+        return None
+    out: dict[str, Decimal] = {}
+    for f in await fn() or []:
+        key = str(f.get("oid") or f.get("cloid") or "")
+        sz = _dec(f.get("sz") or f.get("size"))
+        if key and sz is not None and sz > 0:
+            out[key] = out.get(key, Decimal(0)) + sz
+    return out
+
+
+async def _fill_diffs(pool: asyncpg.Pool, network: str,
+                      venue: dict[str, Decimal]) -> list[dict]:
+    """Local `filled_size` vs the venue's own fills, per order. Report only.
+
+    The third ledger: orders and positions can agree while a locally fabricated ack
+    aggregate still claims size the venue never traded (live: a 0.00001 BTC fill the
+    venue had no record of). Bounded to fills seen in the venue's recent window —
+    `user_fills` is a window, so an order older than it is not evidence of a mismatch.
+    """
+    local = await pool.fetch(
+        """SELECT cloid, venue_oid, symbol, filled_size FROM orders
+            WHERE network=$1 AND filled_size > 0
+              AND updated_at > now() - interval '24 hours'""", network)
+    out: list[dict] = []
+    matched: set[str] = set()
+    for r in local:
+        keys = [k for k in (str(r["venue_oid"]), str(r["cloid"])) if k in venue]
+        matched.update(keys)
+        local_size = _dec(r["filled_size"]) or Decimal(0)
+        venue_size = venue[keys[0]] if keys else Decimal(0)
+        if venue_size != local_size:
+            out.append({"cloid": r["cloid"], "oid": r["venue_oid"],
+                        "symbol": r["symbol"], "local_size": str(local_size),
+                        "venue_size": str(venue_size)})
+    for key, size in venue.items():
+        if key not in matched:
+            out.append({"cloid": None if key.isdigit() else key, "oid": key,
+                        "symbol": None, "local_size": "0", "venue_size": str(size)})
+    return out
+
+
 def _position_diffs(local: dict[str, Decimal], venue: dict[str, Decimal]) -> dict:
     """Local vs venue signed size per symbol. Zero on either side = flat = ignored."""
     local = {s: v for s, v in local.items() if v != 0}
@@ -89,7 +136,8 @@ async def reconcile(pool: asyncpg.Pool, network: str,
     started = datetime.now(tz=UTC)
     diffs: dict = {"local_only": [], "venue_only": [], "state_mismatch": [],
                    "size_mismatch": [], "position_mismatch": [],
-                   "local_position_only": [], "venue_position_only": []}
+                   "local_position_only": [], "venue_position_only": [],
+                   "fill_mismatch": []}
     if network == "paper":
         # Paper state IS local state; there is no external ledger to diff against.
         diffs["note"] = "paper venue has no external state; nothing to reconcile"
@@ -129,6 +177,11 @@ async def reconcile(pool: asyncpg.Pool, network: str,
             "SELECT symbol, size FROM positions WHERE network=$1", network)}
         diffs.update(_position_diffs(
             local_pos, {s: p["size"] for s, p in (await _venue_positions(venue)).items()}))
+        # Fills are the third ledger: a fabricated ack aggregate can survive in
+        # `filled_size` after orders and positions agree.
+        venue_fills = await _venue_fills_by_key(venue)
+        if venue_fills is not None:
+            diffs["fill_mismatch"] = await _fill_diffs(pool, network, venue_fills)
         await venue.aclose()
 
     finished = datetime.now(tz=UTC)

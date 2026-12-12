@@ -76,6 +76,7 @@ class Venue(Protocol):
     async def account(self) -> dict: ...
     async def order_status_by_cloid(self, cloid: str) -> dict | None: ...
     async def fills_by_cloid(self, cloid: str) -> list[dict]: ...
+    async def fills(self) -> list[dict]: ...   # the account's fills: reconcile's ledger
     async def aclose(self) -> None: ...
 
 
@@ -154,6 +155,9 @@ class PaperVenue:
 
     async def fills_by_cloid(self, cloid: str) -> list[dict]:
         return []   # paper fills are already recorded by the ack path
+
+    async def fills(self) -> list[dict]:
+        return []   # paper has no external fill ledger to diff against
 
     async def aclose(self) -> None:
         return None
@@ -367,9 +371,13 @@ class HyperliquidVenue:
         oid = parsed["oid"] if parsed else None
         if oid is None:
             return []
-        fills = await asyncio.to_thread(hl.user_fills, self._info_client(),
-                                        self._creds.account_address)
-        return [f for f in fills if str(f.get("oid")) == str(oid)]
+        return [f for f in await self.fills() if str(f.get("oid")) == str(oid)]
+
+    async def fills(self) -> list[dict]:
+        """The account's fills (`user_fills`, a recent window). Reconciliation diffs
+        them against local `filled_size`, so a row the venue never traded shows up."""
+        return await asyncio.to_thread(hl.user_fills, self._info_client(),
+                                       self._creds.account_address)
 
     async def aclose(self) -> None:
         return None

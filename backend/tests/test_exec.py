@@ -167,7 +167,8 @@ class FakeVenue:
                  venue_status: str | None = None, venue_fills: list | None = None,
                  cancel_ok: bool = True, no_price: bool = False,
                  lookup_fails: bool = False, submit_error: BaseException | None = None,
-                 verify_ack: bool = False, status_shape: str = "flat"):
+                 verify_ack: bool = False, status_shape: str = "flat",
+                 user_fills: list | None = None):
         self.sz = sz_decimals
         self.ack = ack
         # A venue with an independent ledger verifies a fill ack against `/info`
@@ -183,6 +184,7 @@ class FakeVenue:
         self.fill_size = fill_size
         self.venue_status = venue_status
         self.venue_fills = venue_fills or []
+        self.user_fills = user_fills or []
         self.cancel_ok = cancel_ok
         self.no_price = no_price
         self.lookup_fails = lookup_fails
@@ -250,6 +252,10 @@ class FakeVenue:
         if self.lookup_fails:
             raise TimeoutError("simulated fills outage")
         return list(self.venue_fills)
+
+    async def fills(self) -> list[dict]:
+        """The account's fill ledger (`user_fills`): reconcile diffs it per oid."""
+        return list(self.user_fills)
 
     async def aclose(self) -> None:
         return None
@@ -2486,3 +2492,26 @@ async def test_a_buy_limit_goes_out_floored_not_half_even(pool):
     sent = fake.submits[0]
     assert sent.price == Decimal("48155")            # floored, not 48155.0/48156
     assert sent.size * sent.price <= limit.notional_usd
+
+
+async def test_reconcile_reports_a_fill_mismatch_and_never_overwrites(pool):
+    """S9: orders and positions can agree while local `filled_size` still claims size
+    the venue never traded (a fabricated ack aggregate). Fills are a third ledger."""
+    await pool.execute(
+        """INSERT INTO orders (intent_id, network, venue, symbol, side, order_type, tif,
+                               size, price, cloid, venue_oid, state, filled_size,
+                               order_role, stop_price, reduce_only)
+           VALUES ($2,'testnet',$3,'BTC','buy','market','Gtc',5,100,$1,'9001','filled',
+                   5,'entry',95,false)""", "0x" + "cd" * 16, uuid4(), V)
+    venue = FakeVenue(user_fills=[{"oid": "9001", "sz": "2", "px": "100", "tid": "t1"}])
+
+    out = await rec.reconcile(pool, "testnet", venue=venue)
+    diffs = out["diffs"]
+    assert diffs["local_only"] == [] and diffs["position_mismatch"] == []
+    mismatch = diffs["fill_mismatch"]
+    assert len(mismatch) == 1, mismatch
+    assert mismatch[0]["local_size"] == "5" and mismatch[0]["venue_size"] == "2"
+    assert mismatch[0]["oid"] == "9001" and mismatch[0]["symbol"] == "BTC"
+    # report only: the local row is untouched
+    assert Decimal(await pool.fetchval(
+        "SELECT filled_size FROM orders WHERE network='testnet'")) == 5
