@@ -59,6 +59,8 @@ async def run_one(pool: asyncpg.Pool, symbol: str, as_of: datetime,
     if providers is None or budget is None:
         p, b = build_providers(cfg)
         providers, budget = providers or p, budget or b
+    # Apply the run's profile to provider resolution (config per-role overrides win).
+    providers.default_profile = profile if profile in providers.base else "free"
     run_id = await persist.insert_run(
         pool, as_of=as_of, symbol=symbol, network=settings.network, model_profile=profile)
     status: str = "failed"
@@ -93,11 +95,12 @@ async def run_one(pool: asyncpg.Pool, symbol: str, as_of: datetime,
         else:
             status = "no_trade"
     except BudgetExceeded as e:
-        status, error = "budget_exceeded", str(e)
+        status, error = "budget_exceeded", f"{type(e).__name__}: {e}"
     except StageError as e:
-        status, error = "failed", str(e)
-    except Exception as e:  # gate/persist errors end the run with the cause recorded
-        status, error = "failed", str(e)
+        status, error = "failed", f"{type(e).__name__}: {e}"
+    except Exception as e:  # gate/persist errors end the run with the type recorded
+        # Some exceptions (httpx.ReadTimeout) have an empty str(); keep the type.
+        status, error = "failed", f"{type(e).__name__}: {e}".strip()
     finally:
         await persist.finish_run(pool, run_id, status=status,
                                  tokens_in=budget.tokens_in, tokens_out=budget.tokens_out,

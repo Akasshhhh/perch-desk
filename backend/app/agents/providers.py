@@ -86,17 +86,21 @@ async def repair_loop(call: RawCall, schema: type[BaseModel]) -> tuple[BaseModel
     text, usage = await call(None)
     try:
         return schema.model_validate(parse_json_payload(text)), usage
-    except (ValueError, ValidationError):
-        pass
-    text2, usage2 = await call("Your previous reply was invalid. "
-                               "Reply with ONLY a corrected JSON object matching the schema.")
+    except (ValueError, ValidationError) as err:
+        first_err = str(err)[:1200]
+    text2, usage2 = await call(
+        f"Your previous reply was invalid: {first_err}. "
+        "Reply with ONLY a corrected JSON object matching the schema, "
+        "including every required field.")
     usage = Usage(usage.tokens_in + usage2.tokens_in, usage.tokens_out + usage2.tokens_out,
                   usage.cost_usd + usage2.cost_usd)
     try:
         return schema.model_validate(parse_json_payload(text2)), usage
-    except (ValueError, ValidationError):
-        pass
-    text3, usage3 = await call(None)
+    except (ValueError, ValidationError) as err:
+        second_err = str(err)[:1200]
+    text3, usage3 = await call(
+        f"Still invalid: {second_err}. Emit a complete JSON object with all "
+        "required fields populated, and no schema text.")
     usage = Usage(usage.tokens_in + usage3.tokens_in, usage.tokens_out + usage3.tokens_out,
                   usage.cost_usd + usage3.cost_usd)
     try:
@@ -110,24 +114,38 @@ class OpenAICompatProvider:
 
     def __init__(self, base_url: str, model: str, api_key: str | None = None,
                  cost_per_1k_in: float = 0.0, cost_per_1k_out: float = 0.0,
-                 timeout_s: float = 120.0):
+                 timeout_s: float | None = None, json_schema: bool = False):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
+        self.json_schema = json_schema
         self.cost_in, self.cost_out = cost_per_1k_in, cost_per_1k_out
+        # Cold local-Ollama model loads and slow paid routes can exceed 120s;
+        # default 300s, override with LLM_TIMEOUT_S.
+        timeout_s = timeout_s or float(os.environ.get("LLM_TIMEOUT_S", "300"))
         self._client = httpx.AsyncClient(timeout=timeout_s)
 
     async def close(self) -> None:
         await self._client.aclose()
 
-    async def _call(self, system: str, context: str, repair: str | None) -> tuple[str, Usage]:
+    async def _call(self, system: str, context: str, repair: str | None,
+                    schema: type[BaseModel] | None = None) -> tuple[str, Usage]:
         messages = [{"role": "system", "content": system},
                     {"role": "user", "content": context}]
         if repair:
             messages.append({"role": "assistant", "content": "(invalid JSON reply)"})
             messages.append({"role": "user", "content": repair})
+        # Strict JSON Schema when the route supports it (OpenRouter/DeepSeek);
+        # json_object is the fallback for local Ollama. Prevents the model from
+        # echoing the schema instead of an instance.
+        if self.json_schema and schema is not None:
+            fmt = {"type": "json_schema",
+                   "json_schema": {"name": schema.__name__,
+                                   "schema": schema.model_json_schema(), "strict": True}}
+        else:
+            fmt = {"type": "json_object"}
         body = {"model": self.model, "messages": messages, "temperature": 0,
-                "response_format": {"type": "json_object"}}
+                "response_format": fmt}
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
         r = await self._client.post(f"{self.base_url}/chat/completions",
                                     json=body, headers=headers)
@@ -140,7 +158,8 @@ class OpenAICompatProvider:
 
     async def complete(self, role: str, schema: type[BaseModel],
                        system: str, context: str) -> tuple[BaseModel, Usage]:
-        return await repair_loop(lambda repair: self._call(system, context, repair), schema)
+        return await repair_loop(
+            lambda repair: self._call(system, context, repair, schema), schema)
 
 
 class FakeProvider:
@@ -223,15 +242,18 @@ def _context_number(context: str, key: str) -> float | None:
 
 @dataclass
 class ProviderSet:
-    """Providers by profile name + optional per-role overrides (role -> profile)."""
+    """Providers by profile name + optional per-role overrides (role -> profile).
+
+    `default_profile` is the run's selected profile (free|paid); per-role overrides
+    in config/models.yaml still win. Without it, --profile paid silently ran free.
+    """
     base: dict[str, LLMProvider]
     overrides: dict[str, str] = field(default_factory=dict)
+    default_profile: str = "free"
 
     def for_role(self, role: str) -> LLMProvider:
-        profile = self.overrides.get(role)
-        if profile and profile in self.base:
-            return self.base[profile]
-        return self.base["free"]
+        profile = self.overrides.get(role) or self.default_profile
+        return self.base.get(profile) or self.base["free"]
 
 
 def load_models_config(path: str | Path | None = None) -> dict:
@@ -253,7 +275,8 @@ def build_providers(cfg: dict) -> tuple[ProviderSet, Budget]:
             model=os.environ.get(prof.get("model_env", ""), prof.get("default_model", "")),
             api_key=os.environ.get(prof.get("key_env", "")) or None,
             cost_per_1k_in=float(prof.get("cost_per_1k_in", 0)),
-            cost_per_1k_out=float(prof.get("cost_per_1k_out", 0)))
+            cost_per_1k_out=float(prof.get("cost_per_1k_out", 0)),
+            json_schema=bool(prof.get("json_schema", False)))
     overrides = {role: spec["profile"]
                  for role, spec in cfg.get("roles", {}).items() if "profile" in spec}
     budget_cfg = cfg.get("budget", {})
