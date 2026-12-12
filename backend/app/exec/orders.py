@@ -35,7 +35,11 @@ TRANSITIONS: dict[str, set[str]] = {
                   "cancelled"},
     "acknowledged": {"partially_filled", "filled", "cancelled", "rejected", "expired"},
     "partially_filled": {"filled", "cancelled", "rejected", "expired"},
-    "filled": set(),
+    # `filled -> expired` exists for ONE case: an operator resolving an order whose
+    # fill the VENUE denies (a live ack said filled, the venue then knew no such oid
+    # and had no fills). It is reachable only through `reconcile.resolve_order`, which
+    # requires an audited --reason; nothing else in the executor moves a filled row.
+    "filled": {"expired"},
     "cancelled": set(),
     "rejected": set(),
     "expired": set(),
@@ -134,7 +138,8 @@ async def transition(pool: asyncpg.Pool, order_id: UUID, to_state: str, *,
                      reason: str | None = None, payload: dict | None = None,
                      sets: dict | None = None, fill: dict | None = None,
                      fills: list[dict] | None = None,
-                     drop_fabricated_for: str | None = None) -> asyncpg.Record:
+                     drop_fabricated_for: str | None = None,
+                     clamp_fabricated: bool = False) -> asyncpg.Record:
     """Conditional state move + event, one transaction. Raises IllegalTransition if
     the row is not in an allowed source state (including a lost race).
 
@@ -146,7 +151,9 @@ async def transition(pool: asyncpg.Pool, order_id: UUID, to_state: str, *,
     `drop_fabricated_for=<cloid>` removes the locally fabricated ack aggregate for
     that cloid BEFORE the venue's own fills are applied: the venue's per-fill ids
     are the record, and keeping both is the double count this parameter exists to
-    prevent.
+    prevent. `clamp_fabricated` is for the operator resolution path, where the
+    reversal must never take the position past zero (and open a position nobody
+    holds while "fixing" a phantom one).
     """
     froms = allowed_from(to_state)
     if not froms:
@@ -173,7 +180,8 @@ async def transition(pool: asyncpg.Pool, order_id: UUID, to_state: str, *,
                 _json(payload) if payload is not None else None)
             if drop_fabricated_for:
                 await drop_fabricated_fills(conn, order_id=order_id,
-                                            cloid=drop_fabricated_for)
+                                            cloid=drop_fabricated_for,
+                                            clamp=clamp_fabricated)
             if fill is not None:
                 await apply_fill(conn, order_id=order_id, **fill)
             for f in fills or ():
@@ -246,7 +254,7 @@ def is_fabricated(venue_fill_id: str, cloid: str) -> bool:
 
 
 async def drop_fabricated_fills(conn: asyncpg.Connection, *, order_id: UUID,
-                                cloid: str) -> Decimal:
+                                cloid: str, clamp: bool = False) -> Decimal:
     """Supersede the ack-derived fill for `cloid` with the venue's own fills.
 
     An ack's aggregate fill is a locally fabricated row: it stops the gate reading
@@ -261,6 +269,10 @@ async def drop_fabricated_fills(conn: asyncpg.Connection, *, order_id: UUID,
     only works when the venue happens to report the aggregate as one fill: split
     across two fills (1.0 + 4.0 for a 5.0 order) nothing matches the 2.0 row and
     the double count survives.
+
+    `clamp=True` (the operator resolution path) never reverses the position past
+    zero: only the part of the fabricated size the position actually holds is
+    reversed, so correcting a phantom long cannot manufacture a short.
     """
     rows = await conn.fetch(
         "SELECT id, venue_fill_id, price, size FROM fills WHERE order_id=$1", order_id)
@@ -281,9 +293,17 @@ async def drop_fabricated_fills(conn: asyncpg.Connection, *, order_id: UUID,
     order = await conn.fetchrow("SELECT network, symbol, side FROM orders WHERE id=$1",
                                order_id)
     for r in fabricated:
-        await _move_position(conn, network=order["network"], symbol=order["symbol"],
-                             side="sell" if order["side"] == "buy" else "buy",
-                             price=r["price"], size=r["size"])
+        size = Decimal(r["size"])
+        if clamp:
+            held = Decimal(await conn.fetchval(
+                "SELECT coalesce(size, 0) FROM positions WHERE network=$1 AND symbol=$2",
+                order["network"], order["symbol"]) or 0)
+            moved = size if order["side"] == "buy" else -size
+            size = min(held, size) if held * moved > 0 else Decimal(0)
+        if size > 0:
+            await _move_position(conn, network=order["network"], symbol=order["symbol"],
+                                 side="sell" if order["side"] == "buy" else "buy",
+                                 price=r["price"], size=size)
     return sum((r["size"] for r in fabricated), Decimal(0))
 
 

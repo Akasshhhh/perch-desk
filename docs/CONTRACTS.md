@@ -34,7 +34,20 @@ intent -> checked -> submitted -> acknowledged -> partially_filled -> filled
    |-> rejected
 submitted -> filled | partially_filled   # an ack may carry the fill itself
 intent | checked | submitted -> cancelled   # kill-switch cancel pass (pre-fill)
+filled -> expired   # operator resolution ONLY: the venue denies the ack's fill
 ```
+
+`filled -> expired` is reachable only through `app.exec.reconcile.resolve_order`
+(CLI `--resolve-order <id> --state expired --reason ...`), which requires an audited
+reason, deletes only fabricated `<cloid>:N` fill rows, and reverses the position by
+exactly what they moved (clamped at zero). No executor path moves a filled row.
+
+A fill ack is a claim. `HyperliquidVenue` (`verify_ack=True`) verifies it against
+`/info` before any fill/position is written: when `fills_by_cloid` has nothing and
+`orderStatus` does not know the cloid, the order stays non-terminal, an
+`ack_unverified` event and an `exec_unverified` audit (ack payload + venue answer)
+are written, and the executor returns `deferred`. `PaperVenue.verify_ack = False`:
+its ack IS the fill.
 
 Kill-switch cancellation runs through the same state machine (conditional UPDATE +
 `order_events`), including paper orders that are still in flight. Fill ingestion for
@@ -46,8 +59,10 @@ placed on the first fill when the entry has not traded yet.
 execution the gate is **re-run immediately before submit**, so the pass that
 counts is the one from the submit attempt, not the one from the approval.
 Terminal states (`filled`, `cancelled`, `rejected`, `expired`) have no outgoing
-edges. Every transition is one conditional `UPDATE ... WHERE state = ANY(from)`
-plus an `order_events` insert in a single transaction.
+edges, with one operator-only exception: `filled -> expired` when the venue denies
+the fill an ack claimed (see `resolve_order`). Every transition is one conditional
+`UPDATE ... WHERE state = ANY(from)` plus an `order_events` insert in a single
+transaction.
 
 ## PostgreSQL tables
 

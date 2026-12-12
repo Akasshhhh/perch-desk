@@ -9,6 +9,8 @@ is looked up on the venue BY CLOID before the executor would consider a new
 attempt (B5), and `cancel_open_orders` gives the kill switch a venue handle (B12).
 
 CLI: python -m app.exec.reconcile --network testnet [--cancel-dry-run]
+     python -m app.exec.reconcile --resolve-order <order_id> --state expired \
+            --reason venue_unknown_after_ack
 """
 import argparse
 import asyncio
@@ -182,13 +184,79 @@ async def cancel_open_orders(pool: asyncpg.Pool, network: str, *,
     return report
 
 
+async def resolve_order(pool: asyncpg.Pool, order_id: UUID, *, state: str, reason: str,
+                        actor: str = "operator") -> dict:
+    """Operator resolution of ONE locally-diverged order. LOCAL ONLY — no venue write.
+
+    This is the explicit escape hatch for a divergence the executor alone cannot
+    untangle (live: a testnet IOC acked filled while the venue knew no such oid, so a
+    phantom long and a fabricated fill were left behind). It:
+
+    * terminalises the row through the state machine (`--state` terminal only), and
+      allows a `filled` row to be expired because the venue denies the fill;
+    * removes ONLY the fabricated `<cloid>:N` fill rows this executor invented from
+      an ack aggregate — a venue tid is the venue's record and is never deleted;
+    * reverses the position by exactly what those fabricated rows moved, never past
+      zero (correcting a phantom long must not manufacture a short);
+    * writes the order event (inside the transition transaction) and an audit entry.
+
+    `--reason` is mandatory: every resolution is audited with who, what and why.
+    """
+    target = (state or "").strip()
+    if target not in ("expired", "cancelled", "rejected"):
+        raise ValueError(f"resolve state must be expired|cancelled|rejected, got {state!r}")
+    if not (reason or "").strip():
+        raise ValueError("a resolution requires --reason: it is audited, never silent")
+    row = await pool.fetchrow(
+        """SELECT id, run_id, network, cloid, symbol, side, state, filled_size
+             FROM orders WHERE id=$1""", order_id)
+    if row is None:
+        raise KeyError(f"no order {order_id}")
+    # The requested move must be a legal edge for THIS row: a terminal row has none
+    # (nothing to resolve), and only `filled -> expired` may undo a denied fill.
+    if target not in om.TRANSITIONS.get(row["state"], set()):
+        raise om.IllegalTransition(
+            f"order {order_id}: cannot resolve {row['state']} -> {target}")
+
+    await om.transition(pool, order_id, target, reason=reason,
+                        payload={"actor": actor, "cloid": row["cloid"], "reason": reason,
+                                 "from_state": row["state"],
+                                 "filled_size_before": str(row["filled_size"]),
+                                 "note": "operator resolution; no venue write"},
+                        drop_fabricated_for=row["cloid"], clamp_fabricated=True)
+
+    after = await pool.fetchrow(
+        """SELECT state, filled_size,
+                  (SELECT count(*) FROM fills WHERE order_id = o.id) AS fills
+             FROM orders o WHERE o.id=$1""", order_id)
+    position = await pool.fetchval(
+        "SELECT size FROM positions WHERE network=$1 AND symbol=$2",
+        row["network"], row["symbol"])
+    out = {"order_id": str(order_id), "from_state": row["state"],
+           "state": after["state"], "cloid": row["cloid"],
+           "filled_size_before": str(row["filled_size"]),
+           "filled_size_after": str(after["filled_size"]),
+           "fills_remaining": after["fills"],
+           "position_after": str(position) if position is not None else "0",
+           "reason": reason, "actor": actor}
+    async with pool.acquire() as conn:
+        await audit(conn, actor=actor, actor_type="operator", action="order_resolved",
+                    network=row["network"], run_id=row["run_id"], order_id=order_id,
+                    payload=out)
+    return out
+
+
 async def _main(args: argparse.Namespace) -> None:
     from app.db import init_db
 
     network = args.network or settings.network
     pool = await init_db()
     try:
-        out = await reconcile(pool, network)
+        if args.resolve_order:
+            out = await resolve_order(pool, UUID(args.resolve_order),
+                                      state=args.state, reason=args.reason or "")
+        else:
+            out = await reconcile(pool, network)
         print(json.dumps(out, indent=2, default=str))
     finally:
         await pool.close()
@@ -198,6 +266,13 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Reconcile local orders against the venue")
     ap.add_argument("--network", default=None,
                     help="paper | testnet | mainnet (default: NETWORK setting)")
+    ap.add_argument("--resolve-order", default=None, metavar="ORDER_ID",
+                    help="operator resolution of ONE diverged order (local only)")
+    ap.add_argument("--state", default="expired",
+                    choices=["expired", "cancelled", "rejected"],
+                    help="terminal state for --resolve-order (default: expired)")
+    ap.add_argument("--reason", default=None,
+                    help="why this order is being resolved (required, audited)")
     args = ap.parse_args()
     asyncio.run(_main(args))
 
