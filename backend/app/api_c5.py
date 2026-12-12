@@ -11,7 +11,7 @@ rows C2/C3/C4 already write.
 import asyncio
 import json
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Literal
 from uuid import UUID, uuid4
@@ -104,6 +104,10 @@ async def start_run(request: Request, body: RunBody,
     pool = request.app.state.pool
     profile = body.model_profile or _profile()
     as_of = body.as_of or datetime.now(tz=UTC).replace(microsecond=0)
+    # Point-in-time: a future as_of would make every freshness check read a
+    # negative age. One minute of clock skew is tolerated, more is refused.
+    if as_of > datetime.now(tz=UTC) + timedelta(seconds=60):
+        raise HTTPException(422, "as_of is in the future; the desk never prices ahead")
     run_id = uuid4()
     await persist.insert_run(pool, as_of=as_of, symbol=body.symbol,
                              network=settings.network, model_profile=profile,

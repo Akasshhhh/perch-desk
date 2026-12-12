@@ -158,3 +158,81 @@ async def test_stream_unknown_run_emits_error(pool):
         async with c.stream("GET", f"/api/runs/{uuid4()}/stream") as r:
             text = "".join([chunk async for chunk in r.aiter_text()])
     assert "event: error" in text
+
+
+# --- POST /api/runs: exactly one row, terminal status, stream terminates ------
+
+from datetime import timedelta  # noqa: E402
+
+from app.agents.persist import insert_run  # noqa: E402
+from app.agents.providers import Budget, FakeProvider, ProviderSet  # noqa: E402
+
+
+async def _wait_terminal(pool, run_id, timeout=30.0):
+    deadline = datetime.now(tz=UTC) + timedelta(seconds=timeout)
+    while datetime.now(tz=UTC) < deadline:
+        row = await pool.fetchrow("SELECT status, error FROM runs WHERE id=$1", run_id)
+        if row and row["status"] in ("completed", "no_trade", "failed", "budget_exceeded"):
+            return row
+        await __import__("asyncio").sleep(0.05)
+    raise AssertionError(f"run {run_id} never reached a terminal status")
+
+
+async def test_run_one_reuses_a_pre_created_row(pool):
+    """The API pre-creates the run; run_one must not insert a second one."""
+    from app.agents.runner import run_one
+    from tests.test_pipeline import seed_market
+
+    await seed_market(pool)
+    run_id = await insert_run(pool, as_of=datetime(2026, 11, 1, 12, 0, tzinfo=UTC),
+                              symbol="BTC", network="paper", model_profile="free",
+                              status="queued")
+    providers = ProviderSet({"free": FakeProvider(), "paid": FakeProvider("fake-paid")})
+    outcome = await run_one(pool, "BTC", datetime(2026, 11, 1, 12, 0, tzinfo=UTC),
+                            "free", providers, Budget(), {"profiles": {}}, run_id=run_id)
+
+    assert outcome.run_id == run_id
+    assert await pool.fetchval("SELECT count(*) FROM runs") == 1
+    row = await pool.fetchrow("SELECT status FROM runs WHERE id=$1", run_id)
+    assert row["status"] in ("completed", "no_trade")
+    assert await pool.fetchval("SELECT count(*) FROM agent_outputs WHERE run_id=$1",
+                               run_id) > 0
+
+
+async def test_post_runs_creates_one_row_and_its_stream_terminates(pool, monkeypatch):
+    """The route's background task ends the run; the stream then emits done."""
+    from app.agents import runner
+
+    async def fake_run_one(pool_, symbol, as_of, profile="free", **kwargs):
+        run_id = kwargs["run_id"]
+        await pool_.execute(
+            "UPDATE runs SET status='failed', error='stub', finished_at=now() WHERE id=$1",
+            run_id)
+        return runner.RunOutcome(run_id, "failed", None, None, "stub")
+
+    monkeypatch.setattr(runner, "run_one", fake_run_one)
+    monkeypatch.setattr(settings, "operator_password", "secret")
+    monkeypatch.setattr(settings, "network", "paper")
+
+    async with await _client(pool) as c:
+        res = await c.post("/api/runs", json={"symbol": "BTC", "model_profile": "free"},
+                           headers={"x-operator-password": "secret"})
+        assert res.status_code == 202, res.text
+        run_id = res.json()["run_id"]
+        row = await _wait_terminal(pool, run_id)
+        assert row["status"] == "failed"
+        assert await pool.fetchval("SELECT count(*) FROM runs") == 1
+        async with c.stream("GET", f"/api/runs/{run_id}/stream") as stream:
+            text = "".join([chunk async for chunk in stream.aiter_text()])
+    assert "event: done" in text
+    assert '"status": "failed"' in text
+
+
+async def test_post_runs_rejects_a_future_as_of(pool, monkeypatch):
+    monkeypatch.setattr(settings, "operator_password", "secret")
+    future = (datetime.now(tz=UTC) + timedelta(hours=1)).isoformat()
+    async with await _client(pool) as c:
+        res = await c.post("/api/runs", json={"symbol": "BTC", "as_of": future},
+                           headers={"x-operator-password": "secret"})
+    assert res.status_code == 422
+    assert "future" in res.json()["detail"]
