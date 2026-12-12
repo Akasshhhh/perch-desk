@@ -23,6 +23,7 @@ import asyncpg
 
 from app.config import settings
 from app.exec import orders as om
+from app.exec.hyperliquid import parse_order_status
 from app.exec.venue import Venue, VenueError, build_venue
 from app.risk.audit import audit
 
@@ -63,8 +64,8 @@ async def reconcile(pool: asyncpg.Pool, network: str,
         for cloid, row in local.items():
             v = venue_open.get(cloid) or venue_open.get(str(row["venue_oid"]))
             if v is None:
-                st = await venue.order_status_by_cloid(cloid)
-                status = (st or {}).get("order", {}).get("status") if st else None
+                parsed = parse_order_status(await venue.order_status_by_cloid(cloid))
+                status = parsed["status"] if parsed else None
                 if status in ("filled", "canceled", "cancelled", "rejected"):
                     diffs["state_mismatch"].append(
                         {"cloid": cloid, "local_state": row["state"],

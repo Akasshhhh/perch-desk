@@ -349,8 +349,8 @@ class HyperliquidVenue:
     async def fills_by_cloid(self, cloid: str) -> list[dict]:
         """Every venue fill for this cloid's order. `user_fills` keys fills by oid,
         so the oid comes from orderStatus: no oid = no fills on the venue."""
-        status = await self.order_status_by_cloid(cloid)
-        oid = ((status or {}).get("order") or {}).get("oid")
+        parsed = hl.parse_order_status(await self.order_status_by_cloid(cloid))
+        oid = parsed["oid"] if parsed else None
         if oid is None:
             return []
         fills = await asyncio.to_thread(hl.user_fills, self._info_client(),

@@ -191,6 +191,8 @@ def order_status_by_cloid(info, address: str, cloid: str) -> dict | None:
     predates the upstream `dex` fix (hyperliquid-python-sdk issue #253), and without
     it the venue answers `unknownOid` for orders that exist. Only the default perp
     DEX is supported; a non-default DEX is out of scope.
+
+    Returns the RAW reply; `parse_order_status` is the one shape normaliser.
     """
     res = info.post("/info", {"type": "orderStatus", "user": address, "oid": cloid,
                               "dex": ""})
@@ -199,10 +201,31 @@ def order_status_by_cloid(info, address: str, cloid: str) -> dict | None:
     return res
 
 
+def parse_order_status(res: object) -> dict | None:
+    """Normalise an `/info orderStatus` reply to `{oid, status, order}`.
+
+    The live venue nests the order one level deeper than the older flat shape:
+      live:   {"status":"order","order":{"order":{...},"status":"filled",...}}
+      legacy: {"status":"order","order":{"status":"filled","oid":42}}
+    Reading the live reply flat lost the oid and the status, so a real fill looked
+    unverifiable (`ack_unverified`) and `fills_by_cloid` saw no oid. Every consumer
+    goes through this one parser; an `unknownOid` (or a non-order reply) is None.
+    """
+    if not isinstance(res, dict) or res.get("status") == "unknownOid":
+        return None
+    outer = res.get("order")
+    if not isinstance(outer, dict):
+        return None
+    inner = outer.get("order")
+    if isinstance(inner, dict):        # live nested shape
+        return {"oid": inner.get("oid"), "status": outer.get("status"), "order": inner}
+    return {"oid": outer.get("oid"), "status": outer.get("status"), "order": outer}
+
+
 __all__ = [
     "MIN_NOTIONAL_USD", "RoundError", "cancel_by_cloid", "check_min_notional",
     "make_exchange", "make_info", "open_orders", "order_status_by_cloid",
-    "parse_order_response", "place_order", "round_price", "round_size",
-    "sdk_cloid", "signer_address", "symbol_lock", "sz_decimals_by_symbol",
+    "parse_order_response", "parse_order_status", "place_order", "round_price",
+    "round_size", "sdk_cloid", "signer_address", "symbol_lock", "sz_decimals_by_symbol",
     "user_fills", "user_role", "user_state",
 ]

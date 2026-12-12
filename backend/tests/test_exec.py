@@ -91,11 +91,23 @@ AGENT = "0x" + "b2" * 20
 
 
 class FakeInfo:
-    """Mocked `/info` + read methods; records every address it was asked about."""
+    """Mocked `/info` + read methods; records every address it was asked about.
 
-    def __init__(self, roles: dict[str, dict], *, role_error: bool = False):
+    `orderStatus` defaults to the LIVE nested shape, where the order sits one level
+    deeper than the legacy flat reply; `order_status=...` overrides the raw reply
+    (e.g. `{"status": "unknownOid"}`) and `order_status_shape="flat"` restores the
+    older shape. Defaulting to nested keeps the tests from passing on a shape the
+    venue no longer sends.
+    """
+
+    def __init__(self, roles: dict[str, dict], *, role_error: bool = False,
+                 order_status: dict | None = None, order_status_shape: str = "nested",
+                 fills: list | None = None):
         self.roles = {k.lower(): v for k, v in roles.items()}
         self.role_error = role_error
+        self.order_status = order_status
+        self.order_status_shape = order_status_shape
+        self.fills = [{"oid": 42, "tid": 7}] if fills is None else fills
         self.calls: list[tuple[str, dict]] = []
 
     def post(self, path, body):
@@ -105,8 +117,21 @@ class FakeInfo:
                 raise ConnectionError("venue lookup down")
             return self.roles.get(body["user"].lower(), {"role": None})
         if body["type"] == "orderStatus":
-            return {"status": "order", "order": {"status": "open", "oid": "42"}}
+            if self.order_status is not None:
+                return self.order_status
+            if self.order_status_shape == "flat":
+                return {"status": "order", "order": {"status": "open", "oid": "42"}}
+            return {"status": "order", "order": {
+                "order": {"coin": "BTC", "oid": 42, "cloid": body.get("oid"),
+                          "origSz": "1", "sz": "0", "limitPx": "100"},
+                "status": "open", "statusTimestamp": 1}}
         raise AssertionError(f"unexpected /info request: {body['type']}")
+
+    def meta(self):
+        self.calls.append(("meta", {}))
+        return {"universe": [{"name": "BTC", "szDecimals": 5},
+                             {"name": "ETH", "szDecimals": 4},
+                             {"name": "SOL", "szDecimals": 2}]}
 
     def open_orders(self, address):
         self.calls.append(("open_orders", {"address": address}))
@@ -118,7 +143,7 @@ class FakeInfo:
 
     def user_fills(self, address):
         self.calls.append(("user_fills", {"address": address}))
-        return [{"oid": 42, "tid": 7}]
+        return list(self.fills)
 
 
 def _hl_venue(info, *, account=MASTER, key=KEY, read_only=True):
@@ -141,7 +166,7 @@ class FakeVenue:
                  venue_status: str | None = None, venue_fills: list | None = None,
                  cancel_ok: bool = True, no_price: bool = False,
                  lookup_fails: bool = False, submit_error: BaseException | None = None,
-                 verify_ack: bool = False):
+                 verify_ack: bool = False, status_shape: str = "flat"):
         self.sz = sz_decimals
         self.ack = ack
         # A venue with an independent ledger verifies a fill ack against `/info`
@@ -160,6 +185,7 @@ class FakeVenue:
         self.cancel_ok = cancel_ok
         self.no_price = no_price
         self.lookup_fails = lookup_fails
+        self.status_shape = status_shape
         self.submits: list[VenueOrder] = []
         self.cancelled: list[str] = []
         self._open = open_orders or []
@@ -213,6 +239,10 @@ class FakeVenue:
         status = self.venue_status or ("open" if self.venue_has_order else None)
         if status is None:
             return None
+        if self.status_shape == "nested":
+            return {"status": "order", "order": {
+                "order": {"coin": "BTC", "oid": 9001, "cloid": cloid},
+                "status": status, "statusTimestamp": 1}}
         return {"status": "order", "order": {"status": status, "oid": "9001"}}
 
     async def fills_by_cloid(self, cloid: str) -> list[dict]:
@@ -1893,7 +1923,7 @@ async def test_every_read_asks_the_master_and_never_the_signer():
     await v.open_orders()
     await v.positions()
     assert (await v.account())["withdrawable"] == "500"
-    assert (await v.order_status_by_cloid("0xabc"))["order"]["oid"] == "42"
+    assert hl.parse_order_status(await v.order_status_by_cloid("0xabc"))["oid"] == 42
     assert await v.fills_by_cloid("0xabc") == [{"oid": 42, "tid": 7}]
 
     reads = [(n, b) for n, b in info.calls
@@ -1911,3 +1941,83 @@ async def test_order_status_names_the_default_dex_explicitly():
     await _hl_venue(info).order_status_by_cloid("0xabc")
     call = [b for _p, b in info.calls if b.get("type") == "orderStatus"][-1]
     assert call["dex"] == "" and call["user"] == MASTER
+
+
+# --- orderStatus shape: the live reply nests oid/status one level deeper -----
+
+
+def test_parse_order_status_accepts_the_live_nested_and_legacy_flat_shapes():
+    nested = {"status": "order", "order": {
+        "order": {"coin": "BTC", "oid": 67017050220, "cloid": "0xabc",
+                  "origSz": "0.00103", "sz": "0.0", "limitPx": "48199.0"},
+        "status": "filled", "statusTimestamp": 1}}
+    flat = {"status": "order", "order": {"status": "open", "oid": 456}}
+    for raw, oid, status in ((nested, 67017050220, "filled"), (flat, 456, "open")):
+        parsed = hl.parse_order_status(raw)
+        assert parsed["oid"] == oid and parsed["status"] == status
+        assert parsed["order"]["oid"] == oid
+        assert exec_runner._venue_truth(raw) == (status, str(oid))
+    for raw in ({"status": "unknownOid"}, None, {}, {"status": "order"}):
+        assert hl.parse_order_status(raw) is None
+    assert exec_runner._venue_truth(None) == (None, None)
+
+
+async def test_live_nested_filled_status_verifies_the_ack_and_places_the_stop(
+        pool, monkeypatch):
+    """Live: the reply nested oid/status under `order.order`, so a real fill read
+    as unverifiable (`ack_unverified`) and `fills_by_cloid` found no oid. Through
+    the real venue adapter a nested `filled` must verify, write the fill, move the
+    position, sample latency and rest the stop."""
+    filled = {"status": "order", "order": {
+        "order": {"coin": "BTC", "oid": 7001, "cloid": "0xabc", "origSz": "5",
+                  "sz": "5", "limitPx": "100"},
+        "status": "filled", "statusTimestamp": 1}}
+    info = FakeInfo(MASTER_AND_AGENT, order_status=filled, fills=[])  # no per-fill tids
+    # already at the intent's leverage: this test is about the status shape, not leverage
+    info.user_state = lambda _addr: {"assetPositions": [
+        {"position": {"coin": "BTC", "leverage": {"type": "cross", "value": 2}}}]}
+    creds = venue_mod.Credentials("testnet", MASTER, KEY, "https://x")
+    v = venue_mod.HyperliquidVenue(creds, read_only=False, info=info, exchange=object())
+
+    def fake_place(_exchange, *, symbol, is_buy, size, limit_price, tif=None,
+                   trigger_price=None, reduce_only=False, cloid=None):
+        if trigger_price is not None:
+            return {"accepted": True, "oid": "9002", "filled": "0", "avg_price": None,
+                    "resting": True, "error": None}
+        return {"accepted": True, "oid": "7001", "filled": str(size),
+                "avg_price": "100", "resting": False, "error": None}
+
+    monkeypatch.setattr(hl, "place_order", fake_place)
+
+    _run_id, intent = await seed_run(pool, notional="500")   # leverage 2, size 5
+    res = await execute_approved(pool, intent.intent_id, venue=v)
+
+    assert res.status == "executed" and res.state == "filled", res
+    assert Decimal(res.filled_size) == 5
+    assert await pool.fetchval("SELECT count(*) FROM fills WHERE order_id=$1",
+                               res.order_id) == 1
+    assert Decimal((await pool.fetchrow(
+        "SELECT size FROM positions WHERE network=$1 AND symbol='BTC'", NET))["size"]) == 5
+    assert await pool.fetchval("SELECT count(*) FROM latency_samples") == 1
+    stop = await pool.fetchrow(
+        "SELECT size, state, reduce_only FROM orders WHERE parent_order_id=$1 "
+        "AND order_role='stop'", res.order_id)
+    assert stop is not None and Decimal(stop["size"]) == 5
+    assert stop["state"] == "acknowledged" and stop["reduce_only"] is True
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='exec_unverified'") == 0
+
+
+async def test_nested_resting_status_still_reads_as_open(pool):
+    _run_id, limit = await seed_run(pool, notional="500")
+    limit = OrderIntent.model_validate(
+        {**limit.model_dump(), "order_type": "limit", "limit_price": "100"})
+    await pool.execute(
+        "UPDATE agent_outputs SET content=$2::jsonb WHERE run_id=$1 AND stage='intent'",
+        limit.run_id, json.dumps(limit.model_dump(), default=str))
+    res = await execute_approved(pool, limit.intent_id, venue=FakeVenue(ack="rest"))
+    assert res.state == "acknowledged"
+    later = FakeVenue(venue_status="open", status_shape="nested")   # no fills yet
+    out = await exec_runner.ingest_order(pool, res.order_id, venue=later)
+    assert out.status == "noop" and "venue reports open" in out.reason
+

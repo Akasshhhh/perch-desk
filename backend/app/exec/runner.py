@@ -38,7 +38,7 @@ import asyncpg
 from app.config import settings
 from app.contracts import GateMode, OrderIntent
 from app.exec import orders as om
-from app.exec.hyperliquid import RoundError, check_min_notional
+from app.exec.hyperliquid import RoundError, check_min_notional, parse_order_status
 from app.exec.hyperliquid import round_price as _rp
 from app.exec.hyperliquid import round_size as _rs
 from app.exec.venue import Venue, VenueAck, VenueError, VenueOrder, build_venue
@@ -313,9 +313,11 @@ def _dec(v) -> Decimal | None:
 
 def _venue_truth(status: dict | None) -> tuple[str | None, str | None]:
     """(status, oid) out of an `/info orderStatus` reply. `unknownOid` -> (None, None)."""
-    order = (status or {}).get("order") or {}
-    st = str(order.get("status") or "").lower() or None
-    return st, (str(order["oid"]) if order.get("oid") is not None else None)
+    parsed = parse_order_status(status)
+    if parsed is None:
+        return None, None
+    st = str(parsed["status"] or "").lower() or None
+    return st, (str(parsed["oid"]) if parsed["oid"] is not None else None)
 
 
 async def _venue_fills(venue: Venue, cloid: str) -> list[dict]:
@@ -563,8 +565,8 @@ async def _ack_unverified(venue: Venue, cloid: str) -> dict | None:
     except Exception as e:  # noqa: BLE001 — "couldn't ask" is not "it never filled"
         log.exception("ack verification failed for %s", cloid)
         return {"order_status_error": type(e).__name__}
-    order = ((status or {}).get("order") or {}) if isinstance(status, dict) else {}
-    if order.get("oid") is not None:
+    order = parse_order_status(status)
+    if order is not None and order["oid"] is not None:
         return None       # the order exists: the ack aggregate stands in below
     return {"order_status": status}
 
