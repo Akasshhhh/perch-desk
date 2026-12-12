@@ -40,6 +40,7 @@ from app.contracts import GateMode, OrderIntent
 from app.exec import orders as om
 from app.exec.hyperliquid import RoundError, check_min_notional, parse_order_status
 from app.exec.hyperliquid import round_price as _rp
+from app.exec.hyperliquid import round_price_side as _rps
 from app.exec.hyperliquid import round_size as _rs
 from app.exec.venue import Venue, VenueAck, VenueError, VenueOrder, build_venue
 from app.risk import approvals
@@ -221,7 +222,10 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
         px = _rp(ref, sz_dec)
         tif = "Ioc"
     else:
-        px = _rp(Decimal(intent.limit_price or ref), sz_dec)
+        # Side-aware at the venue boundary: a buy limit floors (never pay above the
+        # gated price), a sell limit ceils (never sell below it). Half-even rounding
+        # could do the opposite on a tick boundary.
+        px = _rps(Decimal(intent.limit_price or ref), sz_dec, side=intent.side.value)
         tif = intent.time_in_force.value
     notional = size * px
     if notional > intent.notional_usd:
@@ -771,8 +775,9 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
     # The venue's price rules are applied ONCE, here: the rounded value is both the
     # row's price and the trigger handed to the adapter. Live: the raw stop went out
     # as `triggerPx` (47235.02, BTC allows one decimal) and the venue rejected the
-    # stop, leaving the position unmanaged behind a `rejected` row.
-    stop_px_rounded = _rp(stop_px, sz_dec)
+    # stop, leaving the position unmanaged behind a `rejected` row. Side-aware: a
+    # long's sell stop ceils, so the exit fires no later than the intent asked.
+    stop_px_rounded = _rps(stop_px, sz_dec, side=stop_side)
     async with pool.acquire() as conn:
         stop_id = await om.insert_order(
             conn, intent_id=parent["intent_id"], run_id=run_id, network=network,

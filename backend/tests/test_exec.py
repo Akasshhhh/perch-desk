@@ -1360,12 +1360,13 @@ async def test_stop_trigger_is_rounded_to_the_venue_tick(pool):
 
     stop = fake.submits[-1]
     assert stop.reduce_only is True and stop.trigger_price is not None
-    assert stop.trigger_price == Decimal("47235.0")
-    assert str(stop.trigger_price) == "47235.0"      # five sig figs, one decimal
-    assert str(stop.price) == "47235.0"
+    # A sell trigger never fires later than intended: 47235.06 ceils at this price
+    # (BTC allows one decimal and 5 sig figs, so the tick here is a whole unit).
+    assert stop.trigger_price == Decimal("47236")
+    assert str(stop.price) == "47236"
     row = await pool.fetchrow("SELECT price, state FROM orders WHERE id=$1",
                               res.stop_order_id)
-    assert str(row["price"]) == "47235.0" and row["state"] == "acknowledged"
+    assert str(row["price"]) == "47236" and row["state"] == "acknowledged"
 
 
 async def test_ensure_stop_replaces_a_rejected_stop_and_is_idempotent(pool):
@@ -1389,12 +1390,12 @@ async def test_ensure_stop_replaces_a_rejected_stop_and_is_idempotent(pool):
                                         actor="operator")
     assert out["created"] is True and out["state"] == "acknowledged"
     assert out["stop_order_id"] != str(rejected["id"])
-    assert str(out["trigger_price"]) == "47235.0"
+    assert str(out["trigger_price"]) == "47236"
     assert Decimal(out["size"]) == filled
     assert out["ack"]["accepted"] is True and out["ack"]["resting"] is True
     assert len(venue.submits) == 1
     assert venue.submits[0].reduce_only is True
-    assert venue.submits[0].trigger_price == Decimal("47235.0")
+    assert venue.submits[0].trigger_price == Decimal("47236")
     assert venue.submits[0].cloid != rejected["cloid"]      # a new attempt/cloid
 
     again = await exec_runner.ensure_stop(pool, res.order_id, venue=venue)
@@ -1447,7 +1448,8 @@ def test_an_unrounded_trigger_never_reaches_the_sdk():
                    limit_price=Decimal("47235"), trigger_price=Decimal("47235.02"),
                    reduce_only=True, sz_decimals=5)
     trigger_px = seen["order_type"]["trigger"]["triggerPx"]
-    assert trigger_px == 47235.0 and isinstance(trigger_px, float)
+    # a SELL trigger ceils (exit no later than intended): 47235.06 -> 47236
+    assert trigger_px == 47236.0 and isinstance(trigger_px, float)
 
 
 async def test_a_filled_ack_without_avg_price_still_records_a_fill(pool):
@@ -1871,7 +1873,8 @@ def test_sdk_wire_accepts_every_numeric_we_hand_it():
 
     wire = wire_of()                                          # raises if any str is back
     # 5 sig figs then (6 - szDecimals) decimals: BTC's one decimal, trimmed on the wire
-    assert wire["t"]["trigger"]["triggerPx"] == "47000"        # a real, formatted price
+    # a real, formatted price: 47000.5 is a SELL trigger, so it ceils
+    assert wire["t"]["trigger"]["triggerPx"] == "47001"
     assert wire["t"]["trigger"]["isMarket"] is True and wire["t"]["trigger"]["tpsl"] == "sl"
     assert wire["p"] == "47654.6" and wire["s"] == "0.00103"
     assert wire["r"] is True and wire["b"] is False and wire["a"] == 3
@@ -2446,3 +2449,40 @@ def test_operator_auth_is_byte_safe_and_rate_limited(monkeypatch):
                         headers={"x-operator-password": "wrong"}).status_code
              for _ in range(11)]
     assert codes[:10] == [401] * 10 and codes[10] == 429
+
+
+# --- S8: venue rounding is side-aware at the boundary -------------------------
+
+
+def test_side_aware_rounding_never_rounds_for_the_trader():
+    """Half-even can round a buy limit UP (paying more than the gated price) and a
+    sell/stop trigger DOWN (exiting later than intended)."""
+    # BTC near 48k: the sig-fig step is a whole unit, one decimal allowed
+    px = Decimal("48155.06")
+    assert hl.round_price(px, 5) == Decimal("48155.0")          # half-even (old)
+    assert hl.round_price_side(px, 5, side="buy") == Decimal("48155")
+    assert hl.round_price_side(px, 5, side="sell") == Decimal("48156")
+    # ETH near 3.5k: the sig-fig step is a tenth, two decimals
+    assert hl.round_price_side(Decimal("3500.29"), 4, side="buy") == Decimal("3500.2")
+    assert hl.round_price_side(Decimal("3500.21"), 4, side="sell") == Decimal("3500.3")
+    # already on the tick: unchanged either way, and never a second rounding
+    assert hl.round_price_side(Decimal("100"), 5, side="buy") == Decimal("100")
+    assert hl.round_price_side(Decimal("100"), 5, side="sell") == Decimal("100")
+
+
+async def test_a_buy_limit_goes_out_floored_not_half_even(pool):
+    """The venue boundary, not just the helper: a buy limit one tick above the gated
+    price must not reach the venue at the higher price."""
+    _run_id, limit = await seed_run(pool, price="48155", notional="500")
+    limit = OrderIntent.model_validate(
+        {**limit.model_dump(), "order_type": "limit", "limit_price": "48155.06",
+         "time_in_force": "Gtc"})
+    await pool.execute(
+        "UPDATE agent_outputs SET content=$2::jsonb WHERE run_id=$1 AND stage='intent'",
+        limit.run_id, json.dumps(limit.model_dump(), default=str))
+    fake = FakeVenue(ack="rest")
+    res = await execute_approved(pool, limit.intent_id, venue=fake)
+    assert res.state == "acknowledged", res
+    sent = fake.submits[0]
+    assert sent.price == Decimal("48155")            # floored, not 48155.0/48156
+    assert sent.size * sent.price <= limit.notional_usd

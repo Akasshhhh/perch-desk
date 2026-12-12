@@ -12,7 +12,7 @@ Venue rules enforced here (hyperliquid-execution skill):
   * a timeout never resubmits: the caller looks the cloid up on the venue.
 """
 import asyncio
-from decimal import ROUND_DOWN, Decimal
+from decimal import ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, Decimal
 
 MIN_NOTIONAL_USD = Decimal("10")
 MAX_PX_SIG_FIGS = 5
@@ -27,6 +27,36 @@ def round_price(px: Decimal, sz_decimals: int) -> Decimal:
     """5 significant figures, then (6 - szDecimals) decimals — the venue rule."""
     sig = Decimal(f"{px:.{MAX_PX_SIG_FIGS}g}")
     return round(sig, PX_DECIMALS_BASE - sz_decimals)
+
+
+def venue_tick(px: Decimal, sz_decimals: int) -> Decimal:
+    """The coarser of the venue's two price constraints at THIS price.
+
+    Prices need ≤5 significant figures and ≤(6 - szDecimals) decimals; near 48k the
+    sig-fig step is a whole unit, near 3.5k it is a tenth. Quantising to the coarser
+    step keeps both rules at once.
+    """
+    px = Decimal(px)
+    dec_step = Decimal(1).scaleb(-(PX_DECIMALS_BASE - sz_decimals))
+    sig_step = Decimal(1).scaleb(px.adjusted() - (MAX_PX_SIG_FIGS - 1))
+    return max(dec_step, sig_step)
+
+
+def round_price_side(px: Decimal, sz_decimals: int, *, side: str) -> Decimal:
+    """Directional venue rounding: never worse than the price the intent named.
+
+    `round_price` is half-even, so it can round a buy limit UP (paying more than
+    the gated price) or a sell/stop trigger DOWN (exiting later than intended).
+    A buy limit and a buy trigger floor; a sell limit and a sell trigger ceil —
+    every case rounds against the trader, never for them.
+
+    The trigger/limit distinction is deliberately not consulted: both reduce to
+    "buy lower, sell higher", and a caller that gets this wrong in the *safer*
+    direction is still within the venue rules.
+    """
+    px = Decimal(px)
+    tick = venue_tick(px, sz_decimals)
+    return px.quantize(tick, rounding=ROUND_CEILING if side == "sell" else ROUND_FLOOR)
 
 
 def round_size(sz: Decimal, sz_decimals: int) -> Decimal:
@@ -167,7 +197,10 @@ def place_order(exchange, *, symbol: str, is_buy: bool, size: Decimal,
             raise RoundError(
                 f"refusing to submit unrounded trigger price {trigger_price}: rounding "
                 "needs the symbol's szDecimals (5 sig figs, 6-szDecimals decimals)")
-        trigger_price = round_price(Decimal(trigger_price), sz_decimals)
+        # Side-aware: a sell trigger (a long's stop) ceils, a buy trigger (a short's)
+        # floors — the exit fires no later than the intent asked for.
+        trigger_price = round_price_side(Decimal(trigger_price), sz_decimals,
+                                         side="buy" if is_buy else "sell")
         order_type = {"trigger": {"triggerPx": float(trigger_price), "isMarket": True,
                                   "tpsl": "sl"}}
     else:
@@ -258,6 +291,7 @@ __all__ = [
     "MIN_NOTIONAL_USD", "RoundError", "cancel_by_cloid", "check_min_notional",
     "make_exchange", "make_info", "open_orders", "order_status_by_cloid",
     "parse_order_response", "parse_order_status", "place_order", "round_price",
-    "round_size", "sdk_cloid", "signer_address", "symbol_lock", "sz_decimals_by_symbol",
-    "update_leverage", "user_fills", "user_leverage", "user_role", "user_state",
+    "round_price_side", "round_size", "sdk_cloid", "signer_address", "symbol_lock",
+    "sz_decimals_by_symbol", "update_leverage", "user_fills", "user_leverage",
+    "user_role", "user_state", "venue_tick",
 ]
