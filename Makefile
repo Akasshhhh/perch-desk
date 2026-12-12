@@ -20,9 +20,13 @@ eval:
 backfill:
 	cd backend && python -m app.backfill --days 30 --symbols BTC,ETH,SOL
 
+# Operator kill from the CLI. `OPERATOR_PASSWORD` is REQUIRED when the API has one
+# configured: without the header the route answers 401 and `-f` makes this fail, by
+# design. The kill also works with the API down — `kill-hard` below needs no header.
 kill:
 	curl -fsS -X POST http://localhost:8000/api/kill-switch \
 		-H 'content-type: application/json' \
+		-H "x-operator-password: $$OPERATOR_PASSWORD" \
 		-d '{"engage":true,"flatten":false,"reason":"cli"}'
 
 # Operator-only: also cancel open orders on the venue (paper: local state).
