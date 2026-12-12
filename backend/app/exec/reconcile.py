@@ -1,16 +1,21 @@
-"""Restart reconciliation: diffs local orders against the venue, never overwrites.
+"""Restart reconciliation: diffs local orders AND positions against the venue,
+never overwrites.
 
-Every run writes one `reconciliations` row with what it saw:
-`local_only`, `venue_only`, `state_mismatch`, `size_mismatch`. An operator
-resolves; the executor never "fixes" a local record silently.
+Every run writes one `reconciliations` row with what it saw: order diffs
+(`local_only`, `venue_only`, `state_mismatch`, `size_mismatch`) and position diffs
+(`position_mismatch`, `local_position_only`, `venue_position_only`). An operator
+resolves; the executor never "fixes" a local record silently. `resolve_positions`
+is that explicit, audited path for positions.
 
 Also the cloid recovery scan: a local order that never reached a terminal state
 is looked up on the venue BY CLOID before the executor would consider a new
 attempt (B5), and `cancel_open_orders` gives the kill switch a venue handle (B12).
 
-CLI: python -m app.exec.reconcile --network testnet [--cancel-dry-run]
+CLI: python -m app.exec.reconcile --network testnet
      python -m app.exec.reconcile --resolve-order <order_id> --state expired \
             --reason venue_unknown_after_ack
+     python -m app.exec.reconcile --network testnet --adopt-positions \
+            --reason venue_dust_after_rejected_ack
 """
 import argparse
 import asyncio
@@ -31,9 +36,11 @@ READ_ONLY = True  # reconcile never writes venue state; --cancel-dry-run only re
 
 
 def _dec(v) -> Decimal | None:
+    if v is None or v == "":
+        return None
     try:
         return Decimal(str(v))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, ArithmeticError):
         return None
 
 
@@ -46,12 +53,43 @@ async def _venue_open(venue: Venue) -> dict[str, dict]:
     return out
 
 
+async def _venue_positions(venue: Venue) -> dict[str, dict]:
+    """Venue positions keyed by symbol, size as Decimal. Zero-size rows are kept
+    here (a venue may report a flat position) and filtered by the callers."""
+    out: dict[str, dict] = {}
+    for p in await venue.positions():
+        sz = _dec(p.get("size"))
+        if sz is None or not p.get("symbol"):
+            continue
+        out[p["symbol"]] = {**p, "size": sz}
+    return out
+
+
+def _position_diffs(local: dict[str, Decimal], venue: dict[str, Decimal]) -> dict:
+    """Local vs venue signed size per symbol. Zero on either side = flat = ignored."""
+    local = {s: v for s, v in local.items() if v != 0}
+    venue = {s: v for s, v in venue.items() if v != 0}
+    out = {"position_mismatch": [], "local_position_only": [], "venue_position_only": []}
+    for sym, lsz in local.items():
+        vsz = venue.get(sym)
+        if vsz is None:
+            out["local_position_only"].append({"symbol": sym, "local_size": str(lsz)})
+        elif vsz != lsz:
+            out["position_mismatch"].append(
+                {"symbol": sym, "local_size": str(lsz), "venue_size": str(vsz)})
+    for sym, vsz in venue.items():
+        if sym not in local:
+            out["venue_position_only"].append({"symbol": sym, "venue_size": str(vsz)})
+    return out
+
+
 async def reconcile(pool: asyncpg.Pool, network: str,
                     venue: Venue | None = None) -> dict:
     """Diff local vs venue for `network`, persist the report, return it."""
     started = datetime.now(tz=UTC)
     diffs: dict = {"local_only": [], "venue_only": [], "state_mismatch": [],
-                   "size_mismatch": []}
+                   "size_mismatch": [], "position_mismatch": [],
+                   "local_position_only": [], "venue_position_only": []}
     if network == "paper":
         # Paper state IS local state; there is no external ledger to diff against.
         diffs["note"] = "paper venue has no external state; nothing to reconcile"
@@ -85,6 +123,12 @@ async def reconcile(pool: asyncpg.Pool, network: str,
                 diffs["venue_only"].append(
                     {"cloid": v.get("cloid"), "oid": v.get("oid"), "coin": v.get("coin"),
                      "sz": v.get("sz")})
+        # Positions are a second ledger: an order set can match while a phantom local
+        # position survives (live: local BTC 0.00001 vs a flat venue).
+        local_pos = {r["symbol"]: _dec(r["size"]) or Decimal(0) for r in await pool.fetch(
+            "SELECT symbol, size FROM positions WHERE network=$1", network)}
+        diffs.update(_position_diffs(
+            local_pos, {s: p["size"] for s, p in (await _venue_positions(venue)).items()}))
         await venue.aclose()
 
     finished = datetime.now(tz=UTC)
@@ -247,6 +291,80 @@ async def resolve_order(pool: asyncpg.Pool, order_id: UUID, *, state: str, reaso
     return out
 
 
+async def resolve_positions(pool: asyncpg.Pool, network: str, *, reason: str,
+                            actor: str = "operator",
+                            venue: Venue | None = None) -> dict:
+    """Operator adoption of the VENUE's positions into local state. No order write.
+
+    `reconcile` reports a position divergence; this is the explicit, audited way to
+    clear it (live: a testnet dust long 0.00001 the venue never held, left behind by
+    an ack the venue later denied). For every symbol known locally or on the venue,
+    the local row is set to the venue's signed size/entry (insert or update; a
+    symbol the venue is flat on is kept at size 0). One `audit_log` entry
+    `positions_adopted` carries before/after and the reason. It never places,
+    cancels or modifies an order — the venue is only read.
+    """
+    if not (reason or "").strip():
+        raise ValueError("adopting positions requires --reason: it is audited, never silent")
+    if network == "paper":
+        raise ValueError("paper positions ARE the local ledger; nothing to adopt")
+    if venue is None:
+        venue = build_venue(network, read_only=READ_ONLY)   # reads only, never a write
+    venue_pos = {s: p for s, p in (await _venue_positions(venue)).items()
+                 if p["size"] != 0}
+    await venue.aclose()
+    local = {r["symbol"]: r for r in await pool.fetch(
+        "SELECT symbol, size, entry_price FROM positions WHERE network=$1", network)}
+
+    adopted = []
+    for sym in sorted(set(local) | set(venue_pos)):
+        p = venue_pos.get(sym)
+        before = local.get(sym)
+        after = {
+            "size": p["size"] if p else Decimal(0),
+            "entry_price": _dec(p.get("entry_price")) if p else None,
+            "mark_price": _dec(p.get("mark_price")) if p else None,
+            "unrealized_pnl": _dec(p.get("unrealized_pnl")) if p else None,
+            "funding_paid": _dec(p.get("funding_paid")) if p else None,
+        }
+        unchanged = before is not None and Decimal(before["size"]) == after["size"] and (
+            (before["entry_price"] is None and after["entry_price"] is None)
+            or (before["entry_price"] is not None and after["entry_price"] is not None
+                and Decimal(before["entry_price"]) == after["entry_price"]))
+        adopted.append({
+            "symbol": sym,
+            "before": {"size": str(before["size"]),
+                       "entry_price": str(before["entry_price"])} if before else None,
+            "after": {k: (str(v) if v is not None else None)
+                      for k, v in after.items()},
+            "changed": not unchanged,
+            "_values": after,
+        })
+
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            for a in adopted:
+                v = a.pop("_values")
+                await conn.execute(
+                    """INSERT INTO positions (network, symbol, size, entry_price,
+                                              mark_price, unrealized_pnl, funding_paid,
+                                              updated_at)
+                       VALUES ($1,$2,$3,$4,$5,$6,$7,now())
+                       ON CONFLICT (network, symbol) DO UPDATE SET
+                         size=EXCLUDED.size, entry_price=EXCLUDED.entry_price,
+                         mark_price=EXCLUDED.mark_price,
+                         unrealized_pnl=EXCLUDED.unrealized_pnl,
+                         funding_paid=EXCLUDED.funding_paid, updated_at=now()""",
+                    network, a["symbol"], v["size"], v["entry_price"], v["mark_price"],
+                    v["unrealized_pnl"], v["funding_paid"])
+            await audit(conn, actor=actor, actor_type="operator",
+                        action="positions_adopted", network=network,
+                        payload={"reason": reason, "adopted": adopted,
+                                 "note": "venue positions adopted; no order placed"})
+    return {"network": network, "reason": reason, "actor": actor, "adopted": adopted,
+            "changed": sum(1 for a in adopted if a["changed"])}
+
+
 async def _main(args: argparse.Namespace) -> None:
     from app.db import init_db
 
@@ -256,6 +374,8 @@ async def _main(args: argparse.Namespace) -> None:
         if args.resolve_order:
             out = await resolve_order(pool, UUID(args.resolve_order),
                                       state=args.state, reason=args.reason or "")
+        elif args.adopt_positions:
+            out = await resolve_positions(pool, network, reason=args.reason or "")
         else:
             out = await reconcile(pool, network)
         print(json.dumps(out, indent=2, default=str))
@@ -269,11 +389,14 @@ def main() -> None:
                     help="paper | testnet | mainnet (default: NETWORK setting)")
     ap.add_argument("--resolve-order", default=None, metavar="ORDER_ID",
                     help="operator resolution of ONE diverged order (local only)")
+    ap.add_argument("--adopt-positions", action="store_true",
+                    help="operator adoption of the venue's positions into local state")
     ap.add_argument("--state", default="expired",
                     choices=["expired", "cancelled", "rejected"],
                     help="terminal state for --resolve-order (default: expired)")
     ap.add_argument("--reason", default=None,
-                    help="why this order is being resolved (required, audited)")
+                    help="why this order is being resolved / position adopted "
+                         "(required, audited)")
     args = ap.parse_args()
     asyncio.run(_main(args))
 
