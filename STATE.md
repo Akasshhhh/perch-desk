@@ -5,12 +5,12 @@
 
 ## Current Focus
 
-**C5 complete and verified** (161 backend + 21 Jest tests, production build, live smoke). Next: **backend hardening batch** from the three SubQ audits (transaction safety + delivery gaps), then **C6**.
+**C5 complete; hardening batch complete** (178 backend tests, 15 audit-driven fixes each with a regression test). Next: **C6** — chat copilot + 15-case evals.
 
 ## Next Command
 
 ```
-Run the hardening batch: security/transaction findings + structured logs + alert notifier, then /slice C6
+/slice C6
 ```
 
 ## Done
@@ -24,6 +24,7 @@ Run the hardening batch: security/transaction findings + structured logs + alert
 - [x] **C3 risk gate + kill switch** — verified: `pytest -q` **56 passed** (23 new), ruff clean; e2e fake run → intent → gate verdict pass 12/12 checks → approval `pending`; kill round trip with API **stopped**: engage → intent rejected `kill_switch: engaged for network paper`, no ticket → re-arm → next run passes; `UPDATE`/`DELETE` on `audit_log` raise (append-only trigger, re-proven live); mainnet config stricter on all 7 numeric keys + `locked: true`; operator `edit` to $999,999 re-gates → reject, ticket stays pending.
 - [x] **C4 execution (implementation + live testnet)** — verified: `pytest -q` **151 passed**, ruff clean; two independent SubQ reviews plus five live-discovered fix rounds. **Live testnet on master `0xf5fd…`/agent `0x5632…`**: entry 0.00103 BTC @ 48155 (oid `67017050220`, tid `315638913829913`), protective Stop Market trigger 47235 reduce-only (oid `67018716088`), leverage set 1x, partial close 0.00051 @ 48207 (oid `67019032962`, tid `819982621191582`), kill `--apply` cancelled the stop (open orders 0), reconcile clean on orders **and** positions, remainder + dust flattened → positions `[]`, open orders `0`. Paper e2e and 151 offline tests cover the rest. `docker build backend` succeeds.
 - [x] **C5 web app** — verified: backend `pytest -q` **161 passed**, ruff clean; frontend **21 Jest tests**, `npm run build` passes (also with the API down); live smoke `/login → /runs → /desk → /history`, anon writes 401, unknown action 404, `POST /api/runs` → 202 + **one** run row, SSE closes with `done`; HMAC session cookie (never the password) + allow-listed write proxy adds `x-operator-password` server-side; persistent bar (network/model/kill/mainnet), mainnet banner, non-colour PnL, tabular-nums; `docker compose build web` + `config` OK. `DECISIONS.md` + root `README.md` written.
+- [x] **Hardening batch (3 audits)** — verified: `pytest -q` **178 passed** (17 new), ruff clean; 15 atomic commits. Fixed: refused stop-cancel kept live, filled stop reduces position, venue fill sum beats a fabricated aggregate, ingest across kill cancel, mainnet cancel needs unlock, claim lease released pre-submit, byte-safe auth + per-IP throttle, side-aware price rounding, reconcile fill diffs, audit inside the transition tx, untrusted-news fences at every stage; structured JSON logs with run/order/network, alert notifier (fills/rejects/kills/pipeline failures), `make kill` operator header; dead helpers/types/dup `_dec`/unused attr removed. Testnet read-only clean; no live order.
 
 - Also fixed this session: the live `/info orderStatus` **nested shape** (`{"order":{"order":{...},"status":"filled"}}`) is now parsed by one `parse_order_status` normaliser used by `_venue_truth`, `_ack_unverified`, `fills_by_cloid` and `reconcile` — a real fill no longer reads as `ack_unverified`, and `fills_by_cloid` keeps the oid. And the executor now sets the venue's leverage from the intent (`update_leverage`, read from `user_state`, default 20 cross) inside the per-symbol lock before an opening order; reduce-only/stop never change it. Evidence: `pytest -q` **144 passed**, `ruff check .` clean, paper e2e green; regression tests cover nested filled (ack verified, fill written, position moved, latency sampled, stop placed), nested resting, `unknownOid`, legacy flat, and leverage set-vs-not.
 - [x] **C4 position reconciliation + audited adoption** — verified: `pytest -q` **151 passed** (3 new), `ruff check .` clean. `reconcile --network` now diffs the SECOND ledger: `position_mismatch` (same symbol, local signed size != venue size), `local_position_only` (venue flat on a local symbol), `venue_position_only` (venue symbol absent/zero locally); zero-size = flat on both sides; same single `reconciliations` row; still never overwrites. `resolve_positions` / `--adopt-positions --reason ...` sets each local position to the venue's signed size/entry (a venue-flat symbol is kept at 0), writes one `audit_log(action='positions_adopted')` with before/after, refuses an empty reason and paper, and touches no order. **Live read-only proof on testnet**: reconcile 7 → `local_position_only [{BTC, 0.00001}]`; adopt (`--reason venue_flat_local_dust_after_denied_ack`) → BTC 0.00001@48155 → size 0, entry null; reconcile 8 → every diff empty; audit row `operator / operator / testnet`. No venue order placed or cancelled.
@@ -146,7 +147,14 @@ Run the hardening batch: security/transaction findings + structured logs + alert
 29. C5: SSE deltas are per-stage, not per-token (heartbeat 15s); acceptable for the demo, per-token is a polish item.
 30. C5: live free-model runs need a running Ollama (or a configured OpenAI-compatible free endpoint); without one the run page shows an honest failure.
 31. C5: `middleware.ts` checks cookie presence only (edge has no `node:crypto`); the HMAC is verified in every route handler.
-32. **Security audit (2026-12-13) — pending hardening batch**: stop-cancel `False` handling, filled-stop fill application, fabricated-vs-venue fill totals, ingest-after-kill-cancel, mainnet `--apply` lock check, claim release on refusal, byte-safe `compare_digest` + auth rate limit, side-aware price rounding, reconcile fill diffs, audit-inside-transaction, per-stage untrusted-text fencing. Cross-cutting: structured logs with run/order ids, alert notifier, `make kill` operator header. Ponytail cleanup: unused DB helpers, dead types, duplicate `_dec`, `PaperVenue.cancelled`.
+32. ~~Security audit findings~~ — resolved in the hardening batch (15 commits, 17 new tests). See the Done entry.
+33. Side-aware rounding changed a live-verified value: a sell stop now ceils (`47235.02 → 47236`, fires earlier); `--ensure-stop` on a live entry is the operator proof. Buy limits floor.
+34. Auth throttle is in-memory per process (one worker already required for `settings.network`); a proxy rewriting `client.host` collapses callers into one bucket.
+35. Reconcile fill diffs are bounded by the venue's `user_fills` window and are report-only; resolution stays `--resolve-order` / `--adopt-positions`.
+36. Audit is inside the state-transition tx; `latency_samples` is still a separate insert (a crash can lose a sample, never a state record).
+37. Alerts are fire-and-forget (5 s timeout, no retry); a slow webhook delays the reject path, never blocks a trade.
+38. Claim release is proven for pre-submit refusals; a mainnet retry still needs a live unlock window.
+39. News is fenced into every prompt that forwards it; narratives *derived* from news (judge verdict, risk stances) are not re-fenced — a second-order channel to verify in C6 evals.
 
 ## Decisions This Session
 
