@@ -113,23 +113,26 @@ async def cancel_open_orders(pool: asyncpg.Pool, network: str, *,
               "cancelled": [], "failed": []}
     if not apply:
         return report
-    if network != "paper" and venue is None:
+    if venue is None:
+        # Paper builds a PaperVenue too: cancelling by cloid is the same call on
+        # every target, and paper's own cancel is what the in-process mirror is.
         venue = build_venue(network, read_only=False)
     for row in local:
         try:
-            if venue is not None and network != "paper":
-                ok = await venue.cancel(row["cloid"])
-                if not ok:
-                    report["failed"].append({"cloid": row["cloid"],
-                                             "reason": "venue refused cancel"})
-                    continue
+            if not await venue.cancel(row["cloid"]):
+                report["failed"].append({"cloid": row["cloid"],
+                                         "reason": "venue refused cancel"})
+                continue
+            # Every non-terminal state has a `cancelled` edge (intent/checked/
+            # submitted included): a kill reaches an in-flight order, not just a
+            # resting one — one conditional UPDATE + event per row.
             await om.transition(pool, row["id"], "cancelled", reason=reason,
-                                payload={"actor": actor, "cloid": row["cloid"]})
+                                payload={"actor": actor, "cloid": row["cloid"],
+                                         "from_state": row["state"]})
             report["cancelled"].append(row["cloid"])
         except (om.IllegalTransition, VenueError) as e:
             report["failed"].append({"cloid": row["cloid"], "reason": str(e)})
-    if venue is not None:
-        await venue.aclose()
+    await venue.aclose()
     async with pool.acquire() as conn:
         await audit(conn, actor=actor, actor_type="operator", action="kill_cancel_pass",
                     network=network, payload={"cancelled": len(report["cancelled"]),

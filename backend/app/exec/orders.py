@@ -26,10 +26,13 @@ from app.contracts import OrderState
 # (submitted->expired for a submit timeout, ack->cancelled, partial->cancelled/rejected).
 # `submitted -> filled/partially_filled` exists because a venue ack can carry the
 # fill itself (paper, and Hyperliquid market-IOC): the ack IS the acknowledgement.
+# `intent|checked|submitted -> cancelled` is the kill switch cancelling an order that
+# is still in flight (reason `kill_switch`): a kill must reach every non-terminal row.
 TRANSITIONS: dict[str, set[str]] = {
-    "intent": {"checked", "rejected"},
-    "checked": {"submitted", "rejected"},
-    "submitted": {"acknowledged", "partially_filled", "filled", "rejected", "expired"},
+    "intent": {"checked", "rejected", "cancelled"},
+    "checked": {"submitted", "rejected", "cancelled"},
+    "submitted": {"acknowledged", "partially_filled", "filled", "rejected", "expired",
+                  "cancelled"},
     "acknowledged": {"partially_filled", "filled", "cancelled", "rejected", "expired"},
     "partially_filled": {"filled", "cancelled", "rejected", "expired"},
     "filled": set(),
@@ -55,6 +58,24 @@ def derive_cloid(intent_id: UUID, role: str = "entry", attempt: int = 0) -> str:
     deduplicates for us."""
     seed = f"{intent_id}:{role}:{attempt}".encode()
     return "0x" + hashlib.sha256(seed).hexdigest()[:32]
+
+
+async def next_attempt(pool: asyncpg.Pool, intent_id: UUID, role: str,
+                       network: str) -> int:
+    """The attempt this execution should use for (intent_id, role).
+
+    A previous attempt is only superseded once it reached a TERMINAL state: while
+    one is still live the same attempt (and therefore the same cloid) is reused, so
+    the unique index and the venue both refuse a second order instead of the
+    executor creating one.
+    """
+    row = await pool.fetchrow(
+        """SELECT attempt, state FROM orders
+            WHERE intent_id=$1 AND order_role=$2 AND network=$3
+            ORDER BY attempt DESC LIMIT 1""", intent_id, role, network)
+    if row is None:
+        return 0
+    return int(row["attempt"]) + 1 if is_terminal(row["state"]) else int(row["attempt"])
 
 
 def allowed_from(to_state: str) -> list[str]:
@@ -111,13 +132,15 @@ async def insert_order(conn: asyncpg.Connection, *, intent_id: UUID, run_id: UUI
 
 async def transition(pool: asyncpg.Pool, order_id: UUID, to_state: str, *,
                      reason: str | None = None, payload: dict | None = None,
-                     sets: dict | None = None, fill: dict | None = None) -> asyncpg.Record:
+                     sets: dict | None = None, fill: dict | None = None,
+                     fills: list[dict] | None = None) -> asyncpg.Record:
     """Conditional state move + event, one transaction. Raises IllegalTransition if
     the row is not in an allowed source state (including a lost race).
 
     `fill` — {network, symbol, side, price, size, fee_usd, venue_fill_id} — is
     recorded and the position moved in the SAME transaction (B8): the gate can
-    never read an exposure the fill did not produce.
+    never read an exposure the fill did not produce. `fills` is the same thing for
+    a batch recovered from the venue's fills feed (each one idempotent).
     """
     froms = allowed_from(to_state)
     if not froms:
@@ -144,6 +167,8 @@ async def transition(pool: asyncpg.Pool, order_id: UUID, to_state: str, *,
                 _json(payload) if payload is not None else None)
             if fill is not None:
                 await apply_fill(conn, order_id=order_id, **fill)
+            for f in fills or ():
+                await apply_fill(conn, order_id=order_id, **f)
             return row
 
 
@@ -248,5 +273,6 @@ def now() -> datetime:
 __all__ = [
     "TERMINAL", "TRANSITIONS", "DuplicateOrder", "IllegalTransition", "OrderRow",
     "OrderState", "allowed_from", "apply_fill", "derive_cloid", "insert_order",
-    "is_terminal", "next_state_for_ack", "open_local_orders", "transition",
+    "is_terminal", "next_attempt", "next_state_for_ack", "open_local_orders",
+    "transition",
 ]

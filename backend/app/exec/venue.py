@@ -10,7 +10,7 @@
 """
 import asyncio
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Protocol
@@ -67,6 +67,7 @@ class Venue(Protocol):
     async def positions(self) -> list[dict]: ...
     async def account(self) -> dict: ...
     async def order_status_by_cloid(self, cloid: str) -> dict | None: ...
+    async def fills_by_cloid(self, cloid: str) -> list[dict]: ...
     async def aclose(self) -> None: ...
 
 
@@ -87,6 +88,8 @@ class PaperVenue:
         self.slippage_bps = Decimal(
             slippage_bps if slippage_bps is not None else settings.paper_slippage_bps)
         self._sz = dict(sz_decimals or PAPER_SZ_DECIMALS)
+        self.resting: dict[str, VenueOrder] = {}   # what the paper "venue" holds live
+        self.cancelled: list[str] = []
 
     async def sz_decimals(self, symbol: str) -> int:
         return self._sz[symbol]
@@ -103,6 +106,7 @@ class PaperVenue:
 
         if order.trigger_price is not None:
             # A stop rests on the venue until the market reaches it.
+            self.resting[order.cloid] = order
             return VenueAck(accepted=True, ack_ts=now, resting=True,
                             venue_oid=f"paper-{order.cloid[-8:]}")
 
@@ -110,6 +114,7 @@ class PaperVenue:
             crosses = (order.side == "buy" and order.price >= ref) or \
                       (order.side == "sell" and order.price <= ref)
             if not crosses:
+                self.resting[order.cloid] = order
                 return VenueAck(accepted=True, ack_ts=now, resting=True,
                                 venue_oid=f"paper-{order.cloid[-8:]}")
 
@@ -120,7 +125,11 @@ class PaperVenue:
                         venue_fill_id=f"{order.cloid}:0")
 
     async def cancel(self, cloid: str) -> bool:
-        return True  # nothing exists off-process for paper
+        """Cancel a resting paper order by cloid. Paper state lives in `orders`,
+        so this is the in-process mirror of the venue cancel the kill pass makes."""
+        self.resting.pop(cloid, None)
+        self.cancelled.append(cloid)
+        return True
 
     async def open_orders(self) -> list[dict]:
         return []  # paper state lives in `orders`; reconcile special-cases paper
@@ -134,6 +143,9 @@ class PaperVenue:
     async def order_status_by_cloid(self, cloid: str) -> dict | None:
         return None
 
+    async def fills_by_cloid(self, cloid: str) -> list[dict]:
+        return []   # paper fills are already recorded by the ack path
+
     async def aclose(self) -> None:
         return None
 
@@ -143,9 +155,12 @@ class PaperVenue:
 
 @dataclass(frozen=True)
 class Credentials:
+    """`repr=False` on the key: this object ends up in tracebacks and exception
+    text, and the key must never be printed (hyperliquid-execution skill)."""
+
     network: str
     account_address: str
-    api_wallet_key: str
+    api_wallet_key: str = field(repr=False)
     base_url: str
 
 
@@ -206,7 +221,6 @@ class HyperliquidVenue:
     async def submit(self, order: VenueOrder) -> VenueAck:
         if self.read_only:
             raise VenueError(f"{self.network} venue is read-only until an operator unlocks it")
-        now = datetime.now(tz=UTC)
         # Leverage (set once per asset) is account-wide: serialise per symbol so two
         # submissions cannot interleave a leverage change with an order.
         async with hl.symbol_lock(order.symbol):
@@ -216,6 +230,9 @@ class HyperliquidVenue:
                 limit_price=order.price, tif=order.tif,
                 trigger_price=order.trigger_price, reduce_only=order.reduce_only,
                 cloid=order.cloid)
+        # The ack timestamp is taken AFTER the venue round trip returns, otherwise
+        # the latency histogram measures local work and hides the venue.
+        now = datetime.now(tz=UTC)
         if not res["accepted"]:
             return VenueAck(accepted=False, ack_ts=now, reject_reason=res["error"])
         filled = Decimal(res["filled"] or "0")
@@ -266,6 +283,17 @@ class HyperliquidVenue:
     async def order_status_by_cloid(self, cloid: str) -> dict | None:
         return await asyncio.to_thread(hl.order_status_by_cloid, self._info_client(),
                                        self._creds.account_address, cloid)
+
+    async def fills_by_cloid(self, cloid: str) -> list[dict]:
+        """Every venue fill for this cloid's order. `user_fills` keys fills by oid,
+        so the oid comes from orderStatus: no oid = no fills on the venue."""
+        status = await self.order_status_by_cloid(cloid)
+        oid = ((status or {}).get("order") or {}).get("oid")
+        if oid is None:
+            return []
+        fills = await asyncio.to_thread(hl.user_fills, self._info_client(),
+                                        self._creds.account_address)
+        return [f for f in fills if str(f.get("oid")) == str(oid)]
 
     async def aclose(self) -> None:
         return None
