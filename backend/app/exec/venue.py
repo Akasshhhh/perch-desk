@@ -193,6 +193,49 @@ def load_credentials(network: str) -> Credentials:
                        base_url=base)
 
 
+def verify_identity(info, account_address: str, api_wallet_key: str) -> None:
+    """Fail closed unless `account_address` is a MASTER account and the key signs
+    for it. Reads (`/info`) use this address, so an API-agent address here made
+    every read empty (`unknownOid`, 0 fills, 0 open orders) while orders signed by
+    the same agent key really executed on the master. The agent only signs; the
+    master owns the account and the reads.
+    """
+    def role_of(addr: str) -> tuple[str | None, dict]:
+        try:
+            res = hl.user_role(info, addr)
+        except Exception as exc:   # any lookup failure is fatal: no silent proceed
+            raise VenueError(
+                f"identity check failed: userRole({addr}) lookup error "
+                f"({type(exc).__name__}); refusing to trade on an unverified account"
+            ) from exc
+        if not isinstance(res, dict):
+            raise VenueError(f"identity check failed: userRole({addr}) returned {res!r}")
+        data = res.get("data")
+        return res.get("role"), data if isinstance(data, dict) else {}
+
+    account = account_address.lower()
+    try:
+        signer = hl.signer_address(api_wallet_key).lower()
+    except Exception as exc:
+        raise VenueError("configured API wallet key does not derive a signer address") from exc
+
+    account_role, _ = role_of(account)
+    if account_role != "user":
+        raise VenueError(
+            f"account address {account_address} is an API agent (userRole="
+            f"{account_role!r}), not a master account: /info reads would be empty while "
+            "signed orders execute on the master. Use the master account address and "
+            "keep the agent key as the signer")
+    if signer == account:
+        return   # the master signs for itself: valid
+    signer_role, signer_data = role_of(signer)
+    if signer_role != "agent" or str(signer_data.get("user", "")).lower() != account:
+        raise VenueError(
+            f"signer {signer} is not an API agent of account {account_address} "
+            f"(userRole={signer_role!r}, data.user={signer_data.get('user')}); refusing "
+            "to sign orders for this account")
+
+
 class HyperliquidVenue:
     """SDK-backed venue. `read_only` refuses every write — mainnet stays read-only
     until an operator unlock row exists (checked by the caller)."""
@@ -207,6 +250,16 @@ class HyperliquidVenue:
         self._info = info
         self._exchange = exchange
         self._sz_decimals: dict[str, int] = {}
+        self._identity_checked = False
+        # Before any read or order: an agent address in ACCOUNT_ADDRESS makes every
+        # read empty while signed orders execute on the master. Runs once, cached.
+        self._ensure_identity()
+
+    def _ensure_identity(self) -> None:
+        if not self._identity_checked:
+            verify_identity(self._info_client(), self._creds.account_address,
+                            self._creds.api_wallet_key)
+            self._identity_checked = True
 
     def _info_client(self):
         if self._info is None:
@@ -229,6 +282,7 @@ class HyperliquidVenue:
     async def submit(self, order: VenueOrder) -> VenueAck:
         if self.read_only:
             raise VenueError(f"{self.network} venue is read-only until an operator unlocks it")
+        self._ensure_identity()   # cached; the identity check precedes any order
         # Leverage (set once per asset) is account-wide: serialise per symbol so two
         # submissions cannot interleave a leverage change with an order.
         async with hl.symbol_lock(order.symbol):
@@ -328,5 +382,5 @@ def build_venue(network: str, *,
 
 __all__ = [
     "Credentials", "HyperliquidVenue", "PaperVenue", "RoundError", "Venue", "VenueAck",
-    "VenueError", "VenueOrder", "build_venue", "load_credentials",
+    "VenueError", "VenueOrder", "build_venue", "load_credentials", "verify_identity",
 ]

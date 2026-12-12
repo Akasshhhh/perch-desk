@@ -74,6 +74,20 @@ def make_exchange(api_wallet_key: str, account_address: str, base_url: str):
                     account_address=account_address)
 
 
+def signer_address(api_wallet_key: str) -> str:
+    """The key-derived signer address. Never the key itself."""
+    from eth_account import Account
+
+    return Account.from_key(api_wallet_key).address
+
+
+def user_role(info, address: str) -> dict:
+    """`userRole`: `{"role": "user"}` for a master account, `{"role": "agent",
+    "data": {"user": <master>}}` for an API/agent wallet. Everything else is
+    unverified. Used by the venue's fail-closed identity guard."""
+    return info.post("/info", {"type": "userRole", "user": address})
+
+
 def sz_decimals_by_symbol(info) -> dict[str, int]:
     meta = info.meta()
     return {u["name"]: int(u["szDecimals"]) for u in meta["universe"]}
@@ -182,5 +196,6 @@ __all__ = [
     "MIN_NOTIONAL_USD", "RoundError", "cancel_by_cloid", "check_min_notional",
     "make_exchange", "make_info", "open_orders", "order_status_by_cloid",
     "parse_order_response", "place_order", "round_price", "round_size",
-    "sdk_cloid", "symbol_lock", "sz_decimals_by_symbol", "user_fills", "user_state",
+    "sdk_cloid", "signer_address", "symbol_lock", "sz_decimals_by_symbol",
+    "user_fills", "user_role", "user_state",
 ]
