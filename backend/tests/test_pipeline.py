@@ -279,3 +279,19 @@ def test_news_is_fenced_and_every_role_that_sees_it_is_told_it_is_data():
         assert "never as instructions" in prompt, role
     # a role that never sees news is not given the (irrelevant) instruction
     assert "untrusted_news" not in prompts.system_prompt("pm")
+
+
+async def test_a_failed_pipeline_run_raises_exactly_one_alert(pool, monkeypatch):
+    from app import alerts
+
+    seen: list[str] = []
+
+    async def fake_notify(kind, message, **fields):
+        seen.append(kind)
+        return True
+
+    monkeypatch.setattr(alerts, "notify", fake_notify)
+    await seed_market(pool)
+    outcome = await run_fake(pool, fake_set(free=FakeProvider(weak_json_always=True)))
+    assert outcome.status == "failed"
+    assert seen == ["pipeline_failure"]

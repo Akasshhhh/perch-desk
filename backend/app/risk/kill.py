@@ -21,6 +21,7 @@ import json
 
 import asyncpg
 
+from app import alerts
 from app.config import settings
 from app.db import init_db
 from app.risk.audit import audit
@@ -43,6 +44,9 @@ async def engage(pool: asyncpg.Pool, network: str, *, actor: str, reason: str,
                         action="kill_switch_engage", network=network,
                         payload={"flatten": flatten, "reason": reason,
                                  "cancel_apply": cancel_apply})
+    # The block is committed and audited; an undeliverable alert changes nothing.
+    await alerts.notify("kill_switch", reason, network=network, actor=actor,
+                        flatten=flatten)
     if not cancel_apply:
         return None
     # Lazy import: exec imports the risk package, so the dependency stays one-way.

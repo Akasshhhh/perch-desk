@@ -243,6 +243,14 @@ async def gate(pool: asyncpg.Pool, intent: OrderIntent, *, actor: str = "runner"
     ctx = await gather(pool, intent.symbol, network, intent.as_of)
     v = evaluate(intent, lim, ctx)
     await persist_verdict(pool, v, actor=actor, actor_type=actor_type)
+    if v.verdict == "reject":
+        # Lazy import and a never-raising helper: the gate stays deterministic and
+        # its verdict is already persisted — an alert can only be lost, not traded on.
+        from app import alerts
+
+        await alerts.notify("gate_reject", f"{intent.symbol} {intent.side.value}",
+                            network=network, intent=str(intent.intent_id),
+                            reasons=" | ".join(v.reasons)[:400])
     return v
 
 

@@ -12,7 +12,7 @@ from uuid import UUID
 
 import asyncpg
 
-from app import logs, tools
+from app import alerts, logs, tools
 from app.agents import chopscore, persist
 from app.agents.graph import BudgetExceeded, StageError, build_graph, initial_state
 from app.agents.providers import Budget, ProviderSet, build_providers, load_models_config
@@ -120,6 +120,10 @@ async def run_one(pool: asyncpg.Pool, symbol: str, as_of: datetime,
                                  tokens_in=budget.tokens_in, tokens_out=budget.tokens_out,
                                  cost_usd=Decimal(str(round(budget.cost_usd, 6))),
                                  error=error)
+        if status == "failed":
+            await alerts.notify("pipeline_failure", f"{symbol} run failed",
+                                run=str(run_id), network=settings.network,
+                                error=(error or "")[:400])
     return RunOutcome(run_id, status, intent_id, pm_action, error, gate_verdict)
 
 

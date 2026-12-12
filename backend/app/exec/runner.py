@@ -35,7 +35,7 @@ from uuid import UUID
 
 import asyncpg
 
-from app import logs
+from app import alerts, logs
 from app.config import settings
 from app.contracts import GateMode, OrderIntent
 from app.exec import orders as om
@@ -673,6 +673,11 @@ async def _settle(pool: asyncpg.Pool, venue: Venue, intent: OrderIntent, order_i
 
     log.info("order %s %s %s -> %s", order_id, intent.symbol, intent.side.value,
              row["to_state"])
+    if fill is not None or fill_rows:
+        await alerts.notify("fill", f"{intent.symbol} {intent.side.value}",
+                            network=network, order=str(order_id),
+                            state=row["to_state"],
+                            filled=str(ack.filled_size or 0))
     if latency_ms is not None and mark_ts is not None:
         async with pool.acquire() as conn:
             await conn.execute(

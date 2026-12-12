@@ -30,6 +30,9 @@ class Settings(BaseSettings):
     paper_fee_bps: str = "7"
     paper_slippage_bps: str = "5"
 
+    # Alerts: one Discord/Slack-compatible webhook. Empty = alerts disabled.
+    alert_webhook_url: str = ""
+
     # C4: operator-only surfaces. No password configured = no unlock possible.
     operator_password: str = ""
     mainnet_unlock_ttl_min: int = 60

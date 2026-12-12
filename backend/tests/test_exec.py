@@ -2593,3 +2593,65 @@ async def test_a_log_line_from_the_order_path_carries_run_and_order_ids(pool):
     assert acked[-1]["order_id"] == str(res.order_id)
     assert acked[-1]["run_id"] == str(intent.run_id)
     assert acked[-1]["network"] == NET
+
+
+# --- G2: the alert channel ----------------------------------------------------
+
+
+async def test_alerts_post_to_the_webhook_and_never_raise(monkeypatch):
+    import httpx
+
+    from app import alerts
+
+    sent: list[dict] = []
+    real_client = httpx.AsyncClient
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200)
+
+    monkeypatch.setattr(settings, "alert_webhook_url", "https://hooks.example/x")
+    monkeypatch.setattr(alerts.httpx, "AsyncClient",
+                        lambda **kw: real_client(transport=httpx.MockTransport(ok_handler)))
+    assert await alerts.notify("fill", "BTC buy filled", network="paper") is True
+    assert len(sent) == 1
+    # one payload both Discord (`content`) and Slack (`text`) accept
+    assert "[fill] BTC buy filled" in sent[0]["content"]
+    assert sent[0]["text"] == sent[0]["content"] and "network=paper" in sent[0]["text"]
+
+    # a broken endpoint is swallowed: the trade path already moved on
+    monkeypatch.setattr(alerts.httpx, "AsyncClient",
+                        lambda **kw: real_client(
+                            transport=httpx.MockTransport(lambda r: httpx.Response(500))))
+    assert await alerts.notify("fill", "BTC buy filled") is False
+    monkeypatch.setattr(alerts.httpx, "AsyncClient",
+                        lambda **kw: (_ for _ in ()).throw(httpx.ConnectError("down")))
+    assert await alerts.notify("fill", "BTC buy filled") is False
+
+    # no URL configured: nothing attempted, nothing raised
+    monkeypatch.setattr(settings, "alert_webhook_url", "")
+    assert await alerts.notify("fill", "BTC buy filled") is False
+
+
+async def test_a_fill_a_reject_and_a_kill_each_raise_an_alert(pool, monkeypatch):
+    from app import alerts
+
+    seen: list[str] = []
+
+    async def fake_notify(kind, message, **fields):
+        seen.append(kind)
+        return True
+
+    monkeypatch.setattr(alerts, "notify", fake_notify)
+
+    _run_id, intent = await seed_run(pool)                       # gate pass, no alert
+    assert seen == []
+    await execute_approved(pool, intent.intent_id, venue=FakeVenue())
+    assert "fill" in seen
+
+    await kill.engage(pool, NET, actor="operator", reason="halt trading")
+    assert "kill_switch" in seen
+
+    _run2, rejected = await seed_run(pool, with_ticket=False)    # kill blocks the gate
+    verdict = await gate(pool, rejected)
+    assert verdict.verdict == "reject" and "gate_reject" in seen
