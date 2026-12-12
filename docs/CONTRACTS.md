@@ -297,6 +297,8 @@ config/models.yaml         # profile: free|paid, provider adapters, per-role ove
 
 Required env (see `.env.example`): `DATABASE_URL`, `VENUE=hyperliquid`, `NETWORK=paper`, `MODEL_PROFILE=free`, `HL_TESTNET_*`, `HL_MAINNET_*`, `FREE_LLM_*`, `PAID_LLM_*`, `ALERT_WEBHOOK_URL`, `APP_SECRET`.
 
+`HL_{TESTNET,MAINNET}_ACCOUNT_ADDRESS` is the **master** account (`userRole: "user"`), `HL_{TESTNET,MAINNET}_API_WALLET_KEY` the **agent** signer it authorizes: `/info` reads use the master, writes are signed by the agent and execute on the master. `build_venue` fails closed (`VenueError`) when the configured address is an agent or the signer is not that master's agent.
+
 ## Ports
 
 FastAPI `8000`, Next.js `3000`, PostgreSQL `5432`. Docker Compose service names: `db`, `api`, `web`.

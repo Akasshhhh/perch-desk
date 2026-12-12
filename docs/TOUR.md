@@ -149,7 +149,8 @@ Every important function in the project, with its purpose. **Each slice appends 
 ### One venue interface — `app/exec/venue.py`
 - `Venue` protocol — `venue.py:74` — the only surface the executor and reconciler use: `sz_decimals`, `submit`, `cancel`, `open_orders`, `positions`, `account`, `order_status_by_cloid`.
 - `PaperVenue` — `venue.py:96` — fills against **the mark the gate evaluated**, passed in as `{symbol: (mark, mark_ts)}`, at a deterministic fee + slippage in bps. It never reads "latest". A trigger order rests; a limit only fills if the gate mark already crosses it.
-- `HyperliquidVenue` — `venue.py:258` — agent-wallet signing (`make_exchange`), per-symbol serialised submissions (leverage is account-wide per asset), and `read_only` refusing every write until an operator unlock exists.
+- `HyperliquidVenue` — `venue.py:290` — agent-wallet signing (`make_exchange`), per-symbol serialised submissions (leverage is account-wide per asset), and `read_only` refusing every write until an operator unlock exists.
+- `verify_identity` — `venue.py:196` — **fail-closed account identity**, run once per instance in the constructor (and again, cached, before any submit). `ACCOUNT_ADDRESS` must be the **master** account (`userRole: user`); the key must be an **agent** of that master (`userRole: agent`, `data.user == ACCOUNT_ADDRESS`) or the master itself. Every `/info` read uses the master; the agent only signs, and its orders execute on the master. An agent address in `ACCOUNT_ADDRESS` is rejected with a `VenueError` before any order, lookup errors included — that mismatch is what once made every read empty (`unknownOid`, 0 fills) while a real position sat on the master.
 - `build_venue` — `venue.py:369` — builds a client for the **active network only**. Mainnet with no configured key raises; a mainnet client is never constructed with zero keys.
 - `load_credentials` — `venue.py:216` — reads only the active network's key and **fails closed if both key sets are present**: testnet and mainnet never share a process.
 
@@ -157,7 +158,7 @@ Every important function in the project, with its purpose. **Each slice appends 
 - `round_price` / `round_size` — 5 significant figures and `6 - szDecimals` decimals; size **floors** (never rounds up risk).
 - `check_min_notional` — called **after** the size floor, on the rounded numbers: a size that floored below $10 is never submitted.
 - `parse_order_response` — normalises `resting` / `filled` / `error` replies into one shape.
-- `order_status_by_cloid` — the timeout path: ask the venue about *this* cloid instead of resubmitting.
+- `order_status_by_cloid` — the timeout path: ask the venue about *this* cloid instead of resubmitting. It names `"dex": ""` (default perp DEX) explicitly: SDK 0.24.1 predates the upstream `dex` fix (#253), and without it the venue answers `unknownOid` for live orders. Only the default perp DEX is supported.
 
 ### Order state machine — `app/exec/orders.py`
 - `TRANSITIONS` — the full table, including `submitted -> filled/partially_filled` (an ack can carry the fill) and the B7 terminal paths.
