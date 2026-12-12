@@ -174,7 +174,17 @@ def build_graph(pool: asyncpg.Pool, run_id: UUID, providers: ProviderSet,
                         "stances": [s.model_dump() for s in state["stances"]],
                         "memory": state["data"]["memory"],
                         "chop": _chop_data(state["data"])})
-        return {"pm": d}
+        # The PM is the final sizing authority: a resize must flow into the intent
+        # that the gate sees (C3) — not just into the decisions row.
+        if d.action == "resize" and d.final_notional_usd is not None:
+            state["intent"].notional_usd = d.final_notional_usd
+            await persist.insert_agent_output(
+                pool, run_id, role="pm", stage="intent_resized",
+                model=providers.for_role("pm").model,
+                content={"intent_id": str(state["intent"].intent_id),
+                         "final_notional_usd": str(d.final_notional_usd)},
+                usage=Usage())
+        return {"pm": d, "intent": state["intent"]}
 
     def debate_next(state: RunState) -> str:
         return "debate" if state["debate_round"] < DEBATE_ROUNDS * 2 else "judge"
