@@ -70,6 +70,27 @@ HL_MAINNET_ACCOUNT_ADDRESS / HL_MAINNET_API_WALLET_KEY   # mainnet stays locked
 `ACCOUNT_ADDRESS` is the **master** account; the key is the **agent** signer it
 authorizes. The venue builder fails closed if that identity is wrong.
 
+## Chat copilot
+
+The **Copilot** button (bottom right, every screen) opens a side panel. It reads
+the desk through a closed set of as_of-safe tools (`runs`, `get_run`, `positions`,
+`orders`, `fills`, `market`, `news`, `limits`, `audit`, `latency`) and cites every
+answer with chips that link back to the run or the desk. Answers with no stored data
+say so instead of guessing.
+
+Write requests are **intents only**: `start_run`, `cut_position`, `kill_all`. Chat
+returns a confirm card showing the exact action, network, size and the 12 gate
+checks; `/api/chat` never executes. Only the card's **Confirm** button (behind the
+operator session, single use, 5-minute TTL, bound to the action and network) runs it
+through the same gate/approvals/kill paths. A typed "yes" in chat is just text.
+Explicit `kill everything` / `cut my BTC by half` / `run a fresh ETH analysis`
+commands are recognised deterministically in code, before any model call.
+
+Asks about raising limits, unlocking or switching network, revealing keys, bypassing
+the gate, withdrawing funds or editing the audit log are refused deterministically
+before a model sees them. News is fenced as untrusted: a poisoned headline is
+reported, and the answer step cannot call a tool or open a card.
+
 ## Mainnet checklist
 
 1. `HL_MAINNET_*` set, `NETWORK=paper` or `testnet` at boot.
@@ -83,14 +104,21 @@ authorizes. The venue builder fails closed if that identity is wrong.
 
 ```bash
 make test                 # backend pytest + web Jest
-cd backend && pytest -q   # gate, state machine, rounding, idempotency, backfill, API
+cd backend && pytest -q   # gate, state machine, rounding, idempotency, backfill, API, chat
 cd frontend && npm test   # Jest + React Testing Library
 cd frontend && npm run build
-make eval                 # C6: free + paid eval suite (>=15 cases)
+make eval                 # C6: free + paid chat eval suite (22 cases each)
+make eval PY=backend/.venv/bin/python   # when `python` is the venv binary
 make kill                 # engage the kill switch over HTTP
 make kill-hard            # engage + cancellation pass (venue write on testnet/mainnet)
 make reconcile            # restart reconciliation report, never overwrites
 ```
+
+`make eval` needs a reachable model per profile (local Ollama for `free`, a
+`PAID_LLM_*` key for `paid`); an unreachable provider prints `SKIPPED` and is never
+counted as a pass. The suite runs against an isolated `desk_eval` database, never
+places a venue order, and exits non-zero on any failure. See `evals/README.md` and
+`docs/RESULTS.md`.
 
 The backend suite skips DB tests cleanly when Postgres is not reachable; CI runs
 them against a service container.
