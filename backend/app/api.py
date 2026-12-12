@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 from app import datahealth, tools
 from app.config import settings
 from app.db import init_db
+from app.exec import api as exec_api
 from app.risk import approvals, kill
 
 log = logging.getLogger("api")
@@ -39,11 +40,33 @@ class ApprovalDecideBody(BaseModel):
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.pool = await init_db()
+    await _kill_cancel_pass(app.state.pool)
     yield
     await app.state.pool.close()
 
 
+async def _kill_cancel_pass(pool) -> None:
+    """Startup poller: if the kill switch is engaged, run the cancellation pass.
+
+    Paper cancels locally (that IS the paper venue). Testnet/mainnet are reported,
+    not cancelled — a real venue cancel needs an explicit operator action
+    (`make kill` with --apply), so a process restart can never move funds.
+    """
+    network = settings.network
+    try:
+        if not await kill.is_engaged(pool, network):
+            return
+        from app.exec.reconcile import cancel_open_orders
+
+        report = await cancel_open_orders(pool, network, apply=network == "paper",
+                                          actor="system", reason="kill_switch_at_startup")
+        log.warning("kill switch engaged at startup on %s: %s", network, report)
+    except Exception:  # noqa: BLE001 — startup must never die on a kill-switch poll
+        log.exception("kill cancellation pass failed at startup")
+
+
 app = FastAPI(title="perp-desk", lifespan=lifespan)
+app.include_router(exec_api.router)
 
 
 def _pool():

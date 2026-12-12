@@ -1,0 +1,156 @@
+"""Operator-only execution surfaces.
+
+Every write here requires the OPERATOR_PASSWORD header. Agent/chat/tool paths do
+not have that header and cannot reach these routes: no agent message can switch
+the network or unlock mainnet (risk-gate-invariants).
+
+* POST /api/network          — switch the active network (mainnet needs a live unlock)
+* POST /api/mainnet/unlock   — operator unlock window with a TTL
+* GET  /api/orders           — orders for the active network
+* GET  /api/positions        — positions for the active network
+"""
+import secrets
+from datetime import UTC, datetime
+from decimal import Decimal
+
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from app.config import settings
+from app.exec.venue import VenueError, load_credentials
+from app.risk import unlock as unlock_mod
+from app.risk.audit import audit
+
+router = APIRouter(prefix="/api")
+
+MAINNET = "mainnet"
+
+
+class NetworkBody(BaseModel):
+    network: str = Field(pattern="^(paper|testnet|mainnet)$")
+
+
+class UnlockBody(BaseModel):
+    confirm: str
+
+
+def _pool(request: Request):
+    return request.app.state.pool
+
+
+def require_operator(request: Request) -> str:
+    """Constant-time password check. No password configured = surface disabled."""
+    expected = settings.operator_password
+    if not expected:
+        raise HTTPException(503, "OPERATOR_PASSWORD is not configured; operator surface disabled")
+    given = request.headers.get("x-operator-password", "")
+    if not secrets.compare_digest(given, expected):
+        raise HTTPException(401, "operator password required")
+    return "operator"
+
+
+@router.post("/network")
+async def switch_network(request: Request, body: NetworkBody) -> dict:
+    actor = require_operator(request)
+    pool = _pool(request)
+    target = body.network
+    previous = settings.network
+
+    if target == MAINNET:
+        if not await unlock_mod.is_unlocked(pool, MAINNET):
+            raise HTTPException(423, "mainnet is locked: POST /api/mainnet/unlock first")
+    if target != "paper":
+        try:
+            load_credentials(target)
+        except VenueError as e:
+            raise HTTPException(400, f"{target} venue is not configured: {e}") from e
+
+    settings.network = target
+    async with pool.acquire() as conn:
+        await audit(conn, actor=actor, actor_type="operator", action="network_switch",
+                    network=target, payload={"from": previous, "to": target})
+    return {"network": target, "previous": previous}
+
+
+@router.post("/mainnet/unlock")
+async def mainnet_unlock(request: Request, body: UnlockBody) -> dict:
+    actor = require_operator(request)
+    try:
+        return await unlock_mod.unlock(_pool(request), MAINNET, actor=actor,
+                                       confirm=body.confirm)
+    except unlock_mod.UnlockError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@router.post("/mainnet/lock")
+async def mainnet_lock(request: Request) -> dict:
+    """Close every open unlock window now (the static yaml lock was never lifted)."""
+    actor = require_operator(request)
+    pool = _pool(request)
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            n = await conn.fetchval(
+                "WITH closed AS (UPDATE network_unlocks SET expires_at = now() "
+                "WHERE network=$1 AND expires_at > now() RETURNING 1) "
+                "SELECT count(*) FROM closed", MAINNET)
+            await audit(conn, actor=actor, actor_type="operator", action="lock",
+                        network=MAINNET, payload={"windows_closed": n})
+    if settings.network == MAINNET:
+        settings.network = "paper"
+    return {"network": settings.network, "windows_closed": n}
+
+
+def _jsonable(row) -> dict:
+    return {k: (str(v) if isinstance(v, Decimal) else v.isoformat()
+                if hasattr(v, "isoformat") else v)
+            for k, v in dict(row).items()}
+
+
+@router.get("/orders")
+async def list_orders(request: Request, state: str | None = None,
+                      limit: int = 50) -> dict:
+    limit = max(1, min(limit, 500))
+    sql = """SELECT id, run_id, intent_id, network, symbol, side, order_type, tif, size,
+                    price, stop_price, reduce_only, cloid, venue_oid, state, reject_reason,
+                    latency_ms, order_role, parent_order_id, filled_size, avg_fill_price,
+                    attempt, gate_verdict_id, mark_ts, created_at, updated_at
+               FROM orders WHERE network=$1"""
+    args: list = [settings.network]
+    if state:
+        sql += f" AND state=${len(args) + 1}"
+        args.append(state)
+    sql += f" ORDER BY created_at DESC LIMIT ${len(args) + 1}"
+    args.append(limit)
+    rows = await _pool(request).fetch(sql, *args)
+    return {"network": settings.network, "orders": [_jsonable(r) for r in rows]}
+
+
+@router.get("/positions")
+async def list_positions(request: Request) -> dict:
+    rows = await _pool(request).fetch(
+        """SELECT network, symbol, size, entry_price, mark_price, liquidation_price,
+                  unrealized_pnl, funding_paid, updated_at
+             FROM positions WHERE network=$1 ORDER BY symbol""", settings.network)
+    return {"network": settings.network, "positions": [_jsonable(r) for r in rows]}
+
+
+@router.get("/exec/latency")
+async def latency_percentiles(request: Request, limit: int = 1000) -> dict:
+    """p50/p95 from the last `limit` samples: gate market-data ts -> venue ack."""
+    rows = await _pool(request).fetch(
+        """SELECT latency_ms FROM latency_samples WHERE network=$1
+            ORDER BY id DESC LIMIT $2""", settings.network, max(1, min(limit, 10000)))
+    vals = sorted(r["latency_ms"] for r in rows)
+    if not vals:
+        return {"network": settings.network, "samples": 0, "p50_ms": None, "p95_ms": None}
+
+    def pct(p: float) -> int:
+        idx = min(len(vals) - 1, max(0, int(round(p * (len(vals) - 1)))))
+        return vals[idx]
+
+    return {"network": settings.network, "samples": len(vals), "p50_ms": pct(0.50),
+            "p95_ms": pct(0.95), "max_ms": vals[-1],
+            "checked_at": datetime.now(tz=UTC).isoformat()}
+
+
+__all__ = ["require_operator", "router"]
