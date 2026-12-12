@@ -153,43 +153,47 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
                              reason=f"ticket_changed_after_claim: ticket is "
                                     f"{ticket['status'] if ticket else 'missing'}")
 
+    async def _stop(reason: str) -> ExecResult:
+        """Refuse AFTER the claim, before anything reaches the venue.
+
+        The claim is a lease: releasing it (ticket stays `approved`, audited) is what
+        lets an operator retry a refusal — a re-gate reject, a kill engage, a network
+        mismatch, a PM reject — instead of the ticket being stranded forever on a
+        claimed slot. Nothing here is reachable once an order row exists, i.e. never
+        after a submit.
+        """
+        await approvals.release(pool, intent_id, run_id=run_id, actor=actor,
+                                reason=reason)
+        return await _refuse(pool, intent_id, run_id, network=network, reason=reason)
 
     intent = await approvals.load_intent(pool, run_id)
     if intent.intent_id != intent_id:
-        return await _refuse(pool, intent_id, run_id, network=network,
-                             reason=f"intent {intent_id} is not the authoritative intent "
-                                    f"for run {run_id} (latest is {intent.intent_id})")
+        return await _stop(reason=f"intent {intent_id} is not the authoritative intent "
+                                f"for run {run_id} (latest is {intent.intent_id})")
 
     # B2: the run that produced the intent must belong to the active network.
     run_network = await pool.fetchval("SELECT network FROM runs WHERE id=$1", run_id)
     if run_network != network:
-        return await _refuse(pool, intent_id, run_id, network=network,
-                             reason=f"network mismatch: run is {run_network}, "
-                                    f"executor is {network}")
+        return await _stop(reason=f"network mismatch: run is {run_network}, "
+                                f"executor is {network}")
 
     # B6: the PM rejected this size — never execute it, even in auto mode.
     pm = await _pm_action(pool, run_id)
     if pm is None:
-        return await _refuse(pool, intent_id, run_id, network=network,
-                             reason="no PM decision for this run")
+        return await _stop(reason="no PM decision for this run")
     if pm == "reject":
-        return await _refuse(pool, intent_id, run_id, network=network,
-                             reason="pm_reject: the PM rejected this intent")
+        return await _stop(reason="pm_reject: the PM rejected this intent")
 
     # B3: re-gate immediately before submit. Kill switch and lock are re-read here.
     verdict = await gate(pool, intent, actor=actor, actor_type="system")
     if verdict.verdict != "pass":
-        return await _refuse(pool, intent_id, run_id, network=network,
-                             reason="regate_reject: " + "; ".join(verdict.reasons))
+        return await _stop(reason="regate_reject: " + "; ".join(verdict.reasons))
     if verdict.network.value != network:
-        return await _refuse(pool, intent_id, run_id, network=network,
-                             reason=f"verdict network {verdict.network} != active {network}")
+        return await _stop(reason=f"verdict network {verdict.network} != active {network}")
     if await is_engaged(pool, network):
-        return await _refuse(pool, intent_id, run_id, network=network,
-                             reason="kill_switch engaged between claim and submit")
+        return await _stop(reason="kill_switch engaged between claim and submit")
     if verdict.mark_price is None:
-        return await _refuse(pool, intent_id, run_id, network=network,
-                             reason="no mark price to size the order against")
+        return await _stop(reason="no mark price to size the order against")
 
     ref = Decimal(verdict.mark_price)
     mark_ts = verdict.data_ts
@@ -199,20 +203,17 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
     if venue is None:
         read_only = network == "mainnet" and not await is_unlocked(pool, network)
         if read_only:
-            return await _refuse(pool, intent_id, run_id, network=network,
-                                 reason="mainnet is locked: operator unlock required")
+            return await _stop(reason="mainnet is locked: operator unlock required")
         marks = marks or {intent.symbol: (ref, mark_ts)}
         try:
             venue = build_venue(network, marks=marks, read_only=read_only)
         except VenueError as e:
-            return await _refuse(pool, intent_id, run_id, network=network,
-                                 reason=f"venue_unavailable: {e}")
+            return await _stop(reason=f"venue_unavailable: {e}")
 
     sz_dec = await venue.sz_decimals(intent.symbol)
     size = _rs(intent.notional_usd / ref, sz_dec)
     if size <= 0:
-        return await _refuse(pool, intent_id, run_id, network=network,
-                             reason=f"size rounds to zero at {sz_dec} decimals")
+        return await _stop(reason=f"size rounds to zero at {sz_dec} decimals")
     if intent.order_type.value == "market":
         # The gated notional is the hard ceiling: no slippage wrapper. A market
         # order goes out as an IOC limit at the gate's own mark, so the venue
@@ -228,14 +229,13 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
         size = _rs(intent.notional_usd / px, sz_dec)
         notional = size * px
     if size <= 0 or notional > intent.notional_usd:
-        return await _refuse(pool, intent_id, run_id, network=network,
-                             reason=f"gated_notional_ceiling: {notional} > "
-                                    f"{intent.notional_usd} at {px}")
+        return await _stop(reason=f"gated_notional_ceiling: {notional} > "
+                                  f"{intent.notional_usd} at {px}")
     try:
         # B13: the floor happens first, then the venue minimum is re-checked.
         check_min_notional(size, ref)
     except RoundError as e:
-        return await _refuse(pool, intent_id, run_id, network=network, reason=str(e))
+        return await _stop(reason=str(e))
 
     # A retry only gets a NEW attempt (and cloid) once the previous one is terminal.
     attempt = await om.next_attempt(pool, intent_id, "entry", network)
@@ -272,15 +272,13 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
     if await is_engaged(pool, network):
         await om.transition(pool, order_id, "rejected", reason="kill_switch_before_submit",
                             payload={"cloid": cloid})
-        return await _refuse(pool, intent_id, run_id, network=network,
-                             reason="kill_switch engaged immediately before submit; "
-                                    "no order was sent")
+        return await _stop(reason="kill_switch engaged immediately before submit; "
+                              "no order was sent")
     if network == "mainnet" and not await is_unlocked(pool, network):
         await om.transition(pool, order_id, "rejected", reason="unlock_expired_before_submit",
                             payload={"cloid": cloid})
-        return await _refuse(pool, intent_id, run_id, network=network,
-                             reason="mainnet unlock expired immediately before submit; "
-                                    "no order was sent")
+        return await _stop(reason="mainnet unlock expired immediately before submit; "
+                              "no order was sent")
 
     try:
         ack = await venue.submit(vorder)
