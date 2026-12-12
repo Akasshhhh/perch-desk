@@ -88,11 +88,20 @@ class FakeVenue:
 
     def __init__(self, *, sz_decimals: int = 5, ack: str = "fill",
                  timeout: bool = False, venue_has_order: bool = False,
-                 open_orders: list | None = None):
+                 open_orders: list | None = None, fill_size: Decimal | None = None,
+                 venue_status: str | None = None, venue_fills: list | None = None,
+                 cancel_ok: bool = True, no_price: bool = False):
         self.sz = sz_decimals
         self.ack = ack
-        self.timeout = timeout
+        # A submit timeout hits the FIRST order only: the stop that follows a
+        # recovered fill is a separate submission and must still land.
+        self.timeouts_left = 1 if timeout else 0
         self.venue_has_order = venue_has_order
+        self.fill_size = fill_size
+        self.venue_status = venue_status
+        self.venue_fills = venue_fills or []
+        self.cancel_ok = cancel_ok
+        self.no_price = no_price
         self.submits: list[VenueOrder] = []
         self.cancelled: list[str] = []
         self._open = open_orders or []
@@ -101,7 +110,8 @@ class FakeVenue:
         return self.sz
 
     async def submit(self, order: VenueOrder) -> VenueAck:
-        if self.timeout:
+        if self.timeouts_left > 0:
+            self.timeouts_left -= 1
             raise TimeoutError("simulated submit timeout")
         self.submits.append(order)
         if self.ack == "reject":
@@ -110,14 +120,23 @@ class FakeVenue:
         if self.ack == "rest":
             return VenueAck(accepted=True, ack_ts=datetime.now(tz=UTC), resting=True,
                             venue_oid="9001")
-        size = order.size if self.ack == "fill" else order.size / 2
+        if order.trigger_price is not None:
+            # A protective stop rests until the market reaches it — it does not fill
+            # on submission, and a test double that filled it would hide that.
+            return VenueAck(accepted=True, ack_ts=datetime.now(tz=UTC), resting=True,
+                            venue_oid="9002")
+        if self.fill_size is not None:
+            size = self.fill_size
+        else:
+            size = order.size if self.ack == "fill" else order.size / 2
         return VenueAck(accepted=True, ack_ts=datetime.now(tz=UTC), venue_oid="9001",
-                        filled_size=size, avg_price=Decimal("100"),
+                        filled_size=size,
+                        avg_price=None if self.no_price else Decimal("100"),
                         fee_usd=Decimal("0.35"), venue_fill_id=f"{order.cloid}:0")
 
     async def cancel(self, cloid: str) -> bool:
         self.cancelled.append(cloid)
-        return True
+        return self.cancel_ok
 
     async def open_orders(self) -> list[dict]:
         return self._open
@@ -129,9 +148,13 @@ class FakeVenue:
         return {"network": self.network}
 
     async def order_status_by_cloid(self, cloid: str) -> dict | None:
-        if self.venue_has_order:
-            return {"status": "order", "order": {"status": "open", "oid": "9001"}}
-        return None
+        status = self.venue_status or ("open" if self.venue_has_order else None)
+        if status is None:
+            return None
+        return {"status": "order", "order": {"status": status, "oid": "9001"}}
+
+    async def fills_by_cloid(self, cloid: str) -> list[dict]:
+        return list(self.venue_fills)
 
     async def aclose(self) -> None:
         return None
@@ -318,14 +341,43 @@ async def test_submit_timeout_with_venue_order_recovers_by_cloid_single_order(po
     fake = FakeVenue(timeout=True, venue_has_order=True)
     res = await execute_approved(pool, intent.intent_id, venue=fake)
     assert res.status == "executed" and res.state == "acknowledged"
-    assert res.reason and "cloid" in res.reason
+    assert res.reason and "recovered" in res.reason
     assert await pool.fetchval("SELECT count(*) FROM orders") == 1
     assert len(fake.submits) == 0                      # nothing was really submitted
     assert await pool.fetchval(
         "SELECT count(*) FROM audit_log WHERE action='exec_recovered'") == 1
 
 
-async def test_submit_timeout_without_venue_order_expires_and_never_retries(pool):
+async def test_submit_timeout_that_really_filled_recovers_the_fill_not_expired(pool):
+    """The venue unknown-oid path is the ONLY path to `expired`. A filled order that
+    timed out locally must ingest its fill and move the position, or the gate would
+    read flat exposure while the venue holds a position."""
+    _run_id, intent = await seed_run(pool, with_ticket=False, notional="500")  # size 5
+    await pool.execute(
+        "INSERT INTO approvals (intent_id, run_id, status) VALUES ($1,$2,'approved')",
+        intent.intent_id, intent.run_id)
+    fake = FakeVenue(timeout=True, venue_status="filled",
+                     venue_fills=[{"tid": "t1", "px": "100.05", "sz": "5",
+                                   "fee": "0.35"}])
+    res = await execute_approved(pool, intent.intent_id, venue=fake)
+    assert res.state == "filled" and res.filled_size == "5"
+    order = await pool.fetchrow("SELECT state, filled_size, venue_oid FROM orders "
+                                "WHERE id=$1", res.order_id)
+    assert order["state"] == "filled" and Decimal(order["filled_size"]) == 5
+    assert order["venue_oid"] == "9001"
+    pos = await pool.fetchrow("SELECT size FROM positions WHERE network=$1 "
+                              "AND symbol='BTC'", NET)
+    assert pos is not None and Decimal(pos["size"]) == 5
+    assert await pool.fetchval("SELECT count(*) FROM fills WHERE order_id=$1",
+                               res.order_id) == 1
+    # the protective stop landed for the filled size; no second ENTRY was sent
+    assert len(fake.submits) == 1 and fake.submits[0].reduce_only is True
+    assert Decimal(fake.submits[0].size) == 5
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='exec_expired'") == 0
+
+
+async def test_submit_timeout_without_venue_order_or_fills_expires(pool):
     _run_id, intent = await seed_run(pool, with_ticket=False)
     await pool.execute(
         "INSERT INTO approvals (intent_id, run_id, status) VALUES ($1,$2,'approved')",
@@ -333,9 +385,34 @@ async def test_submit_timeout_without_venue_order_expires_and_never_retries(pool
     res = await execute_approved(pool, intent.intent_id, venue=FakeVenue(timeout=True))
     assert res.status == "refused" and res.state == "expired"
     assert await pool.fetchval("SELECT count(*) FROM orders") == 1
-    # a retry of the same intent cannot create a second live entry
-    again = await execute_approved(pool, intent.intent_id)
-    assert again.status == "noop"
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='exec_expired'") == 1
+    assert await pool.fetchval("SELECT count(*) FROM fills") == 0
+
+
+async def test_expired_attempt_retries_with_a_fresh_cloid_and_one_order(pool):
+    """A wedged attempt is not permanent: once attempt 0 is terminal the retry gets
+    attempt 1 (new cloid) and exactly one order reaches the venue."""
+    _run_id, intent = await seed_run(pool, with_ticket=False)
+    await pool.execute(
+        "INSERT INTO approvals (intent_id, run_id, status) VALUES ($1,$2,'approved')",
+        intent.intent_id, intent.run_id)
+    first = await execute_approved(pool, intent.intent_id, venue=FakeVenue(timeout=True))
+    assert first.state == "expired"
+    # the operator re-queues the ticket after the failed attempt consumed the claim
+    await pool.execute("UPDATE approvals SET claimed_at=NULL WHERE intent_id=$1",
+                       intent.intent_id)
+
+    fake = FakeVenue()
+    second = await execute_approved(pool, intent.intent_id, venue=fake)
+    assert second.status == "executed" and second.state == "filled"
+    rows = await pool.fetch(
+        """SELECT cloid, attempt, state FROM orders
+            WHERE intent_id=$1 AND order_role='entry' ORDER BY attempt""", intent.intent_id)
+    assert [r["attempt"] for r in rows] == [0, 1]
+    assert rows[0]["cloid"] != rows[1]["cloid"]
+    assert rows[0]["state"] == "expired" and rows[1]["state"] == "filled"
+    assert len([s for s in fake.submits if not s.reduce_only]) == 1  # one ENTRY only
 
 
 def test_cloid_is_stable_and_attempt_scoped():
@@ -755,6 +832,40 @@ async def test_kill_engage_without_apply_only_blocks(pool):
     assert stop_state == "acknowledged"  # dry: nothing cancelled without --apply
 
 
+async def test_kill_cancel_pass_reaches_an_in_flight_order_and_its_stop(pool):
+    """`intent`/`checked`/`submitted` have a `cancelled` edge: one conditional
+    UPDATE + a kill event per row, never a `failed` row."""
+    _run_id, filled = await seed_run(pool)
+    res = await execute_approved(pool, filled.intent_id)
+    assert res.state == "filled"
+    stop_cloid = await pool.fetchval(
+        "SELECT cloid FROM orders WHERE order_role='stop' AND state='acknowledged'")
+
+    _rid, live = await seed_run(pool)
+    entry_cloid = om.derive_cloid(live.intent_id, "entry")
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO orders (intent_id, network, venue, symbol, side, order_type,
+                                   tif, size, price, cloid, state, order_role)
+               VALUES ($1,$2,'hyperliquid','BTC','buy','limit','Gtc',1,100,$3,'submitted',
+                       'entry')""", live.intent_id, NET, entry_cloid)
+
+    report = await kill.engage(pool, NET, actor="operator", reason="operator halt",
+                               cancel_apply=True)
+    assert report["failed"] == []
+    assert set(report["cancelled"]) == {entry_cloid, stop_cloid}
+    assert (await pool.fetchval("SELECT state FROM orders WHERE cloid=$1", entry_cloid)) \
+        == "cancelled"
+    assert (await pool.fetchval("SELECT state FROM orders WHERE cloid=$1", stop_cloid)) \
+        == "cancelled"
+    ev = await pool.fetchrow(
+        """SELECT reason, payload FROM order_events
+            WHERE to_state='cancelled' AND payload->>'cloid'=$1""", entry_cloid)
+    assert ev is not None and "kill_switch" in ev["reason"]
+    assert await pool.fetchval(
+        "SELECT count(*) FROM orders WHERE state IN ('intent','checked','submitted')") == 0
+
+
 # --- B13: rounding, min notional after the floor ---------------------------
 
 
@@ -913,3 +1024,255 @@ async def test_pipeline_auto_mode_executes_after_a_pass(pool, monkeypatch, tmp_p
         outcome.intent_id)
     assert entry is not None and entry["state"] == "filled"
     assert Decimal(entry["size"]) == Decimal("5")
+
+
+# --- independent review fixes -------------------------------------------------
+
+
+async def test_late_kill_engage_between_gate_and_submit_never_sends(pool, monkeypatch):
+    """Finding 4: the kill switch is re-read immediately before `venue.submit`."""
+    _run_id, intent = await seed_run(pool)
+    calls = {"n": 0}
+
+    async def flaky(_pool, _network):
+        calls["n"] += 1
+        return calls["n"] > 1        # clear after the gate, engaged before the wire
+
+    monkeypatch.setattr(exec_runner, "is_engaged", flaky)
+    fake = FakeVenue()
+    res = await execute_approved(pool, intent.intent_id, venue=fake)
+    assert res.status == "refused" and "before submit" in res.reason
+    assert fake.submits == []
+    state = await pool.fetchval("SELECT state FROM orders WHERE intent_id=$1",
+                               intent.intent_id)
+    assert state == "rejected"       # terminal: no live row is left behind
+
+
+async def test_expired_mainnet_unlock_between_gate_and_submit_never_sends(pool, monkeypatch):
+    """Finding 10: the unlock window is re-read in the same breath as the kill switch."""
+    monkeypatch.setattr(settings, "network", "mainnet")
+    intent = await _seed_mainnet_ticket(pool)
+    await unlock.unlock(pool, "mainnet", actor="operator", confirm="UNLOCK MAINNET")
+    calls = {"n": 0}
+
+    async def expiring(_pool, _network, now=None):
+        calls["n"] += 1
+        return calls["n"] == 1       # live when the venue is built, expired at the wire
+
+    monkeypatch.setattr(exec_runner, "is_unlocked", expiring)
+    fake = FakeVenue()
+    monkeypatch.setattr(exec_runner, "build_venue", lambda *a, **k: fake)
+    res = await execute_approved(pool, intent.intent_id)
+    assert res.status == "refused" and "unlock expired" in res.reason
+    assert fake.submits == []
+    assert await pool.fetchval("SELECT state FROM orders WHERE intent_id=$1",
+                               intent.intent_id) == "rejected"
+
+
+async def test_submitted_notional_never_exceeds_the_gated_notional(pool):
+    """Finding 7: no slippage wrapper — the gated notional is the hard ceiling."""
+    _run_id, intent = await seed_run(pool, notional="500")
+    fake = FakeVenue()
+    res = await execute_approved(pool, intent.intent_id, venue=fake)
+    assert res.status == "executed"
+    entry = fake.submits[0]
+    assert entry.size * entry.price <= intent.notional_usd
+
+    # a limit price above the mark: the size shrinks so size x price stays under it
+    _rid, limit_intent = await seed_run(pool, notional="500")
+    limit_intent = OrderIntent.model_validate(
+        {**limit_intent.model_dump(), "order_type": "limit", "limit_price": "104"})
+    await pool.execute(
+        "UPDATE agent_outputs SET content=$2::jsonb WHERE run_id=$1 AND stage='intent'",
+        limit_intent.run_id, json.dumps(limit_intent.model_dump(), default=str))
+    fake2 = FakeVenue()
+    res2 = await execute_approved(pool, limit_intent.intent_id, venue=fake2)
+    assert res2.status == "executed"
+    assert fake2.submits[0].size * fake2.submits[0].price <= limit_intent.notional_usd
+
+
+async def test_stop_is_sized_to_the_fill_and_resized_when_more_fills(pool):
+    """Finding 6: 40% fill -> 40% stop; the rest fills later -> stop resized to 100%."""
+    _run_id, intent = await seed_run(pool, with_ticket=False, notional="500")  # size 5
+    await pool.execute(
+        "INSERT INTO approvals (intent_id, run_id, status) VALUES ($1,$2,'approved')",
+        intent.intent_id, intent.run_id)
+    fake = FakeVenue(fill_size=Decimal("2"))
+    res = await execute_approved(pool, intent.intent_id, venue=fake)
+    assert res.state == "partially_filled"
+    stop = await pool.fetchrow(
+        """SELECT id, cloid, size, state, reduce_only FROM orders
+            WHERE parent_order_id=$1 AND order_role='stop'""", res.order_id)
+    assert stop is not None and Decimal(stop["size"]) == 2
+    assert stop["state"] == "acknowledged" and stop["reduce_only"] is True
+
+    later = FakeVenue(venue_status="filled",
+                      venue_fills=[{"tid": "t2", "px": "100", "sz": "3", "fee": "0.2"}])
+    out = await exec_runner.ingest_order(pool, res.order_id, venue=later)
+    assert out.state == "filled"
+    assert Decimal(await pool.fetchval("SELECT filled_size FROM orders WHERE id=$1",
+                                       res.order_id)) == 5
+    assert Decimal((await pool.fetchrow(
+        "SELECT size FROM positions WHERE network=$1 AND symbol='BTC'", NET))["size"]) == 5
+    stops = await pool.fetch(
+        """SELECT size, state, cloid FROM orders
+            WHERE parent_order_id=$1 AND order_role='stop' ORDER BY attempt""", res.order_id)
+    assert [(Decimal(s["size"]), s["state"]) for s in stops] == [
+        (2, "cancelled"), (5, "acknowledged")]
+    assert later.cancelled == [stops[0]["cloid"]]
+    # replaying the same fills changes nothing (idempotent by venue_fill_id)
+    again = await exec_runner.ingest_order(pool, res.order_id, venue=later)
+    assert again.state == "filled"
+    assert await pool.fetchval("SELECT count(*) FROM fills WHERE order_id=$1",
+                               res.order_id) == 2
+
+
+async def test_resting_order_records_a_pending_stop_placed_on_first_fill(pool):
+    _run_id, limit = await seed_run(pool, notional="500")
+    limit = OrderIntent.model_validate(
+        {**limit.model_dump(), "order_type": "limit", "limit_price": "100"})
+    await pool.execute(
+        "UPDATE agent_outputs SET content=$2::jsonb WHERE run_id=$1 AND stage='intent'",
+        limit.run_id, json.dumps(limit.model_dump(), default=str))
+    res = await execute_approved(pool, limit.intent_id, venue=FakeVenue(ack="rest"))
+    assert res.state == "acknowledged"
+    assert await pool.fetchval("SELECT count(*) FROM orders WHERE order_role='stop'") == 0
+    assert await pool.fetchval(
+        """SELECT count(*) FROM order_events
+            WHERE order_id=$1 AND reason='stop_pending'""", res.order_id) == 1
+
+    later = FakeVenue(venue_status="open",
+                      venue_fills=[{"tid": "t9", "px": "100", "sz": "5", "fee": "0.35"}])
+    out = await exec_runner.ingest_order(pool, res.order_id, venue=later)
+    assert out.state == "filled"
+    stop = await pool.fetchrow(
+        "SELECT size, state, reduce_only FROM orders WHERE parent_order_id=$1 "
+        "AND order_role='stop'", res.order_id)
+    assert stop is not None and Decimal(stop["size"]) == 5
+    assert stop["state"] == "acknowledged" and stop["reduce_only"] is True
+
+
+async def test_a_filled_ack_without_avg_price_still_records_a_fill(pool):
+    """Finding 13: never silently drop a fill because the ack omitted a price."""
+    _run_id, intent = await seed_run(pool, notional="500")
+    res = await execute_approved(pool, intent.intent_id, venue=FakeVenue(no_price=True))
+    assert res.state == "filled"
+    fill = await pool.fetchrow("SELECT price, size FROM fills WHERE order_id=$1",
+                               res.order_id)
+    assert fill is not None and Decimal(fill["size"]) == 5
+    assert Decimal(fill["price"]) == Decimal("100")   # the price we sent
+    assert Decimal((await pool.fetchrow(
+        "SELECT size FROM positions WHERE network=$1 AND symbol='BTC'", NET))["size"]) == 5
+
+
+def test_credentials_repr_never_contains_the_key():
+    """Finding 11: this object lands in tracebacks and error strings."""
+    key = "0x" + "ab" * 32
+    creds = venue_mod.Credentials("testnet", "0x" + "22" * 20, key, "https://x")
+    for text in (repr(creds), str(creds), f"{creds!r}"):
+        assert key not in text and "abababab" not in text
+        assert "api_wallet_key" not in text
+    assert "0x" + "22" * 20 in repr(creds)            # the address may be shown
+
+
+async def test_ack_timestamp_is_taken_after_the_venue_round_trip(monkeypatch):
+    """Finding 5: latency must include the venue call, not just local work."""
+    import time
+
+    seen = {}
+
+    def slow_place(*_a, **_k):
+        time.sleep(0.05)
+        seen["done"] = datetime.now(tz=UTC)
+        return {"accepted": True, "oid": "1", "filled": "0", "avg_price": None,
+                "resting": True, "error": None}
+
+    monkeypatch.setattr(venue_mod.hl, "place_order", slow_place)
+    creds = venue_mod.Credentials("testnet", "0xabc", "0xkey", "https://x")
+    v = venue_mod.HyperliquidVenue(creds, read_only=False, exchange=object())
+    ack = await v.submit(VenueOrder(network="testnet", symbol="BTC", side="buy",
+                                    size=Decimal("1"), price=Decimal("100"),
+                                    order_type="limit", cloid="0x1"))
+    assert ack.ack_ts >= seen["done"]
+
+
+async def test_load_intent_tiebreaks_same_timestamp_on_id(pool):
+    """Finding 12: two artifacts in one transaction share created_at; id decides."""
+    at = await seed_market(pool)
+    run_id = await insert_run(pool, as_of=at, symbol="BTC", network=NET,
+                              model_profile="test")
+    base = mk_intent(run_id=run_id, as_of=at, notional_usd=Decimal("500"))
+    edited = base.model_copy(update={"intent_id": uuid4(), "notional_usd": Decimal("300")})
+    for stage, artifact in (("intent", base), ("intent_edited", edited)):
+        await insert_agent_output(pool, run_id, role="trader", stage=stage, model="test",
+                                  content=artifact.model_dump(), usage=Usage())
+    await pool.execute(
+        "UPDATE agent_outputs SET created_at='2026-01-01T00:00:00Z' WHERE run_id=$1",
+        run_id)
+    # ids are random uuids, so pin them: the edited artifact must win on `id DESC`
+    # even though it was inserted second (heap order would return the base intent).
+    await pool.execute(
+        "UPDATE agent_outputs SET id='00000000-0000-0000-0000-000000000001' "
+        "WHERE run_id=$1 AND stage='intent'", run_id)
+    await pool.execute(
+        "UPDATE agent_outputs SET id='00000000-0000-0000-0000-000000000002' "
+        "WHERE run_id=$1 AND stage='intent_edited'", run_id)
+    got = await approvals.load_intent(pool, run_id)
+    assert got.intent_id == edited.intent_id
+    assert got.notional_usd == Decimal("300")
+    assert (await approvals.load_intent(pool, run_id)).intent_id == edited.intent_id
+
+
+def test_kill_and_approval_routes_require_the_operator_password(monkeypatch):
+    """Finding 3: no write route is reachable without the operator header."""
+    from fastapi.routing import APIRoute
+    from fastapi.testclient import TestClient
+
+    from app import api as api_mod
+    from app.exec.api import require_operator
+
+    writes = [r for r in api_mod.app.routes if isinstance(r, APIRoute)
+              and r.methods & {"POST", "PUT", "PATCH", "DELETE"}]
+    assert writes
+    for r in writes:
+        assert require_operator in [d.call for d in r.dependant.dependencies], r.path
+
+    monkeypatch.setattr(settings, "operator_password", "")
+    client = TestClient(api_mod.app)   # no lifespan: auth is checked before the pool
+    body = {"engage": False, "reason": "test"}
+    assert client.post("/api/kill-switch", json=body).status_code == 503
+    assert client.post(f"/api/approvals/{uuid4()}/decide",
+                       json={"action": "reject"}).status_code == 503
+
+    monkeypatch.setattr(settings, "operator_password", "secret")
+    assert client.post("/api/kill-switch", json=body).status_code == 401
+    assert client.post("/api/kill-switch", json=body,
+                       headers={"x-operator-password": "wrong"}).status_code == 401
+    assert client.post(f"/api/approvals/{uuid4()}/decide",
+                       json={"action": "reject"}).status_code == 401
+
+
+async def test_kill_cli_paths_still_work_without_a_password(pool, monkeypatch):
+    """The header only guards HTTP: the CLI calls the functions directly."""
+    monkeypatch.setattr(settings, "operator_password", "")
+    await kill.engage(pool, NET, actor="operator", reason="cli halt")
+    assert await kill.is_engaged(pool, NET) is True
+    await kill.re_arm(pool, NET, actor="operator", reason="cli re-arm")
+    assert await kill.is_engaged(pool, NET) is False
+
+
+async def test_decision_that_lands_after_the_claim_wins(pool, monkeypatch):
+    """Finding 9: the claim is a lease — the ticket is re-read before anything is sized."""
+    _run_id, intent = await seed_run(pool)
+    real_claim = approvals.claim
+
+    async def claim_then_edit(*args, **kwargs):
+        row = await real_claim(*args, **kwargs)
+        await pool.execute("UPDATE approvals SET status='edited' WHERE intent_id=$1",
+                           intent.intent_id)
+        return row
+
+    monkeypatch.setattr(exec_runner.approvals, "claim", claim_then_edit)
+    res = await execute_approved(pool, intent.intent_id)
+    assert res.status == "refused" and "ticket_changed_after_claim" in res.reason
+    assert await pool.fetchval("SELECT count(*) FROM orders") == 0
