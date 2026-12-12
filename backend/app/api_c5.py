@@ -97,19 +97,14 @@ class RunBody(BaseModel):
     model_profile: Literal["free", "paid"] | None = None
 
 
-@router.post("/runs", status_code=202)
-async def start_run(request: Request, body: RunBody,
-                    actor: str = Depends(require_operator)) -> dict:
-    """Queue one pipeline run in the background. Returns at once with the id."""
-    pool = request.app.state.pool
-    profile = body.model_profile or _profile()
-    as_of = body.as_of or datetime.now(tz=UTC).replace(microsecond=0)
-    # Point-in-time: a future as_of would make every freshness check read a
-    # negative age. One minute of clock skew is tolerated, more is refused.
-    if as_of > datetime.now(tz=UTC) + timedelta(seconds=60):
-        raise HTTPException(422, "as_of is in the future; the desk never prices ahead")
+async def enqueue_run(pool, *, symbol: str, profile: str, as_of: datetime) -> dict:
+    """Create the run row and start the pipeline in the background.
+
+    Shared by `POST /api/runs` and the chat confirm card so a chat-confirmed run
+    and an operator-launched run go through the exact same path.
+    """
     run_id = uuid4()
-    await persist.insert_run(pool, as_of=as_of, symbol=body.symbol,
+    await persist.insert_run(pool, as_of=as_of, symbol=symbol,
                              network=settings.network, model_profile=profile,
                              run_id=run_id, status="queued")
 
@@ -117,16 +112,30 @@ async def start_run(request: Request, body: RunBody,
         from app.agents.runner import run_one
 
         try:
-            await run_one(pool, body.symbol, as_of, profile, run_id=run_id)
+            await run_one(pool, symbol, as_of, profile, run_id=run_id)
         except Exception:  # noqa: BLE001 — run_one records its own failure status
             log.exception("background run %s crashed", run_id)
 
     task = asyncio.create_task(_bg())
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)
-    return {"run_id": str(run_id), "status": "queued", "symbol": body.symbol,
+    return {"run_id": str(run_id), "status": "queued", "symbol": symbol,
             "model_profile": profile, "network": settings.network,
             "as_of": as_of.isoformat()}
+
+
+@router.post("/runs", status_code=202)
+async def start_run(request: Request, body: RunBody,
+                    actor: str = Depends(require_operator)) -> dict:
+    """Queue one pipeline run in the background. Returns at once with the id."""
+    profile = body.model_profile or _profile()
+    as_of = body.as_of or datetime.now(tz=UTC).replace(microsecond=0)
+    # Point-in-time: a future as_of would make every freshness check read a
+    # negative age. One minute of clock skew is tolerated, more is refused.
+    if as_of > datetime.now(tz=UTC) + timedelta(seconds=60):
+        raise HTTPException(422, "as_of is in the future; the desk never prices ahead")
+    return await enqueue_run(request.app.state.pool, symbol=body.symbol,
+                             profile=profile, as_of=as_of)
 
 
 @router.get("/runs")

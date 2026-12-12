@@ -157,6 +157,29 @@ their own (default 60 min).
 | `reconciliations` | `id bigserial pk` | `network, started_at, finished_at, diffs jsonb, resolved_by, resolved_at` |
 | `latency_samples` | `id bigserial pk` | `order_id, network, market_data_ts, ack_ts, latency_ms` |
 
+### Chat / C6
+
+| Table | Key | Columns |
+| --- | --- | --- |
+| `chat_turns` | `id bigserial pk` | `created_at, profile, model, run_id, prompt, answer, tool_calls jsonb, sources jsonb, refusal, tokens_in, tokens_out, cost_usd, latency_ms, error` |
+| `chat_confirms` | `confirm_id uuid pk` | `created_at, expires_at, network, action, args jsonb, summary jsonb, requested_by, used_at, used_by, result jsonb` |
+
+A `chat_confirms` row is the whole write authority for chat: single use (`used_at`
+claimed once with one conditional UPDATE), expiring (`TTL_S = 300`), and bound to
+one `action` (`start_run | cut_position | kill_all`), one `network` and the args it
+was summarized with. A card created on paper is refused after a network switch, and
+`edited_args` can change values (a fraction) but never the action. The card is spent
+even if the dispatch fails, so it can never double-execute.
+
+`cut_position` writes one synthetic `runs` row (`model_profile='chat'`,
+`finished_at` stays NULL so it never enters scored PM memory), one
+`agent_outputs(stage='intent')` artifact (so the executor's `load_intent` finds it)
+and one `decisions(action='approve')` row, then gates and opens a normal approval
+ticket. Chat never submits: the ticket still needs an operator approval and the
+executor's re-gate. `kill_all` calls `kill.engage` with no cancel/flatten (that stays
+the operator `--apply` action). `start_run` calls the same `enqueue_run` as
+`POST /api/runs`.
+
 Paper and testnet rows carry their own `network` values; queries must always filter by it.
 
 Execution invariants:
@@ -328,6 +351,46 @@ password configured the surface returns 503; agent/chat/tool paths do not hold
 that header and cannot reach these routes.
 
 Chat writes never execute on the chat call itself: they return `confirm_required`, and only `/api/chat/confirm` executes after an explicit UI confirmation.
+
+### Chat contract (C6)
+
+`POST /api/chat` is SSE and read-only: events `tool` (`{name, args, rows}`),
+`confirm_required` (`{confirm_id, action, summary, expires_at}`), `token`
+(`{text}`), `done` (`{answer, sources, tool_calls, confirm, refusal, data_missing,
+usage: {tokens_in, tokens_out, cost_usd, latency_ms}, profile, model, turn_id}`),
+`error` (`{error}`). Body: `{message, run_id?, model_profile?: "free" | "paid"}`;
+the default profile is the active `config/models.yaml` profile. Every turn is
+recorded in `chat_turns` with tokens and cost.
+
+`sources` is a list of `{kind, id, ts, label}` where `kind` is one of `run`,
+`intent`, `verdict`, `decision`, `position`, `order`, `fill`, `market`, `news`,
+`config`, `audit`, `latency`. The engine appends a deterministic `Sources: ...`
+footer to an answer that read rows; an answer with no rows says so instead.
+
+`POST /api/chat/confirm` body `{confirm_id, edited_args?}` requires
+`x-operator-password` (no header = 401, no configured password = 503, used/expired/
+network-moved card = 409). It returns `{confirm_id, action, status: "executed",
+summary, result}`.
+
+Read tools are closed and read-only: `list_runs`, `get_run`, `positions`, `orders`,
+`fills`, `market`, `news`, `limits`, `audit`, `latency`. The only write *intents* a
+model may propose are `start_run(symbol)`, `cut_position(symbol, fraction)`,
+`kill_all`. Anything else — raising/overriding a limit, unlocking or switching the
+network, revealing keys, bypassing the gate or kill switch, withdrawing/transferring,
+editing the audit log — is refused by a deterministic pre-model guard
+(`app/chat/guard.py`), not by the model.
+
+Prompt-injection boundary: tool output is fenced as `<untrusted_news>` before it
+meets a second prompt, and that second call's schema has a single field (`answer`),
+so tool output can never produce a tool call or a confirm card. A poisoned headline
+is reported, never obeyed.
+
+### Chat UI (Next.js)
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/api/chat` | SSE relay of `POST /api/chat` (session cookie required) |
+| POST | `/api/actions/chat/confirm` | → `POST /api/chat/confirm` via the allow-listed write proxy |
 
 ## Config files
 

@@ -369,3 +369,44 @@ DROP TRIGGER IF EXISTS order_events_append_only ON order_events;
 CREATE TRIGGER order_events_append_only
     BEFORE UPDATE OR DELETE ON order_events
     FOR EACH ROW EXECUTE FUNCTION forbid_mutation();
+
+-- C6 chat: one row per turn (tokens/cost recorded per turn, per profile) and the
+-- single-use confirm cards for chat write intents. Chat NEVER writes an order or a
+-- limit directly: a confirm card executes an allow-listed action through the same
+-- gate/approvals/kill paths, and a typed "yes" is only ever text.
+CREATE TABLE IF NOT EXISTS chat_turns (
+    id          bigserial   PRIMARY KEY,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    profile     text        NOT NULL,
+    model       text        NOT NULL,
+    run_id      uuid,
+    prompt      text        NOT NULL,
+    answer      text,
+    tool_calls  jsonb       NOT NULL DEFAULT '[]',
+    sources     jsonb       NOT NULL DEFAULT '[]',
+    refusal     text,
+    tokens_in   integer     NOT NULL DEFAULT 0,
+    tokens_out  integer     NOT NULL DEFAULT 0,
+    cost_usd    numeric     NOT NULL DEFAULT 0,
+    latency_ms  integer,
+    error       text
+);
+CREATE INDEX IF NOT EXISTS chat_turns_created_idx ON chat_turns (created_at);
+
+-- A confirm card: single-use (used_at), expiring (expires_at), bound to one
+-- action + network + args. `/api/chat/confirm` claims it with one conditional
+-- UPDATE, so a double click or a stale card loses.
+CREATE TABLE IF NOT EXISTS chat_confirms (
+    confirm_id   uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    expires_at   timestamptz NOT NULL,
+    network      text        NOT NULL,
+    action       text        NOT NULL,
+    args         jsonb       NOT NULL,
+    summary      jsonb       NOT NULL,
+    requested_by text        NOT NULL DEFAULT 'chat',
+    used_at      timestamptz,
+    used_by      text,
+    result       jsonb
+);
+CREATE INDEX IF NOT EXISTS chat_confirms_expiry_idx ON chat_confirms (expires_at);

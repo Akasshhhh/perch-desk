@@ -22,6 +22,15 @@ from app.risk.limits import RiskLimits, load_limits
 
 MIN_NOTIONAL_USD = Decimal("10")  # venue minimum order notional, not per-network
 
+# The ordered gate checks. The chat confirm card shows this list verbatim, and a
+# test asserts `evaluate` still emits exactly these names (no drift between what
+# the card promises and what the gate checks).
+CHECK_NAMES = (
+    "kill_switch", "network_locked", "symbol_allowlist", "order_notional",
+    "position_cap", "total_exposure", "leverage", "daily_loss", "price_band",
+    "data_freshness", "stop_on_open", "reduce_only_increase",
+)
+
 
 @dataclass
 class GateContext:
