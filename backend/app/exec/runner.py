@@ -234,7 +234,10 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
     # A retry only gets a NEW attempt (and cloid) once the previous one is terminal.
     attempt = await om.next_attempt(pool, intent_id, "entry", network)
     cloid = om.derive_cloid(intent_id, "entry", attempt)
-    vorder = _venue_order(intent, size, cloid, px, tif=tif)
+    # The venue must see the SAME reduce-only flag the row records, otherwise a close
+    # reaches the venue as an ordinary order that can open (and flip) a position.
+    vorder = _venue_order(intent, size, cloid, px, tif=tif,
+                          reduce_only=intent.reduce_only)
 
     # Persist the row (intent->checked->submitted) BEFORE the venue call, so a
     # crash leaves a cloid the recovery scan can find.
