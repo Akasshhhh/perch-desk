@@ -3,8 +3,9 @@
 // Server-only by import graph (route handlers + server components); the browser
 // never imports this module.
 
-export const API_BASE =
-  process.env.API_BASE_URL ?? process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+// Server-side env only: no NEXT_PUBLIC_* on purpose, so the value can never be
+// inlined into a browser bundle.
+export const API_BASE = process.env.API_BASE_URL ?? "http://localhost:8000";
 
 export type ApiResult<T> = { ok: true; data: T } | { ok: false; error: string; status?: number };
 
