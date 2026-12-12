@@ -14,7 +14,7 @@ from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from app import datahealth, tools
@@ -127,31 +127,36 @@ async def market(symbol: str, as_of: datetime | None = None) -> dict:
     }
 
 
-# --- C3: risk surfaces. Auth/session is C5: every route below must eventually
-# require the operator session — agent/chat tokens can never reach them. ---
+# --- C3: risk surfaces. Every write below requires the operator password (the
+# same dependency the network/unlock routes use): agent/chat tokens do not carry
+# it, so no agent message can re-arm the kill switch or approve an order. With no
+# OPERATOR_PASSWORD configured the surface fails closed (503). The kill CLI calls
+# `app.risk.kill` directly, so it keeps working with the API down. ---
 
 
 @app.post("/api/kill-switch")
-async def kill_switch(body: KillSwitchBody) -> dict:
+async def kill_switch(body: KillSwitchBody,
+                      actor: str = Depends(exec_api.require_operator)) -> dict:
     """Engage blocks new orders for the active network (flatten flag is acted on
-    by C4's execution layer); engage=false re-arms. Chat/agents may request an
-    ENGAGE (C6), but re-arm stays operator-only once C5 auth lands."""
+    by C4's execution layer); engage=false re-arms. Both need the operator header:
+    a re-arm is exactly as dangerous as an unlock."""
     pool = _pool()
     network = settings.network
     if body.engage:
-        await kill.engage(pool, network, actor="operator",
+        await kill.engage(pool, network, actor=actor,
                           reason=body.reason, flatten=body.flatten)
     else:
-        await kill.re_arm(pool, network, actor="operator", reason=body.reason)
+        await kill.re_arm(pool, network, actor=actor, reason=body.reason)
     return await kill.state(pool, network)
 
 
 @app.post("/api/approvals/{intent_id}/decide")
-async def decide_approval(intent_id: UUID, body: ApprovalDecideBody) -> dict:
+async def decide_approval(intent_id: UUID, body: ApprovalDecideBody,
+                          actor: str = Depends(exec_api.require_operator)) -> dict:
     """Operator decision on a pending ticket. An edit re-gates: config wins."""
     try:
         return await approvals.decide(_pool(), intent_id, action=body.action,
-                                      notional=body.notional)
+                                      notional=body.notional, actor=actor)
     except approvals.ApprovalError as e:
         raise HTTPException(409, str(e)) from e
 
