@@ -42,13 +42,17 @@ filled -> expired   # operator resolution ONLY: the venue denies the ack's fill
 reason, deletes only fabricated `<cloid>:N` fill rows, and reverses the position by
 exactly what they moved (clamped at zero). No executor path moves a filled row.
 
-Reconciliation reports **two ledgers**, orders and positions. `python -m
+Reconciliation reports **three ledgers**, orders, positions and fills. `python -m
 app.exec.reconcile --network <net>` writes one `reconciliations` row whose `diffs`
 carry the order diffs (`local_only`, `venue_only`, `state_mismatch`,
-`size_mismatch`) and the position diffs (`position_mismatch`: same symbol, local
+`size_mismatch`), the position diffs (`position_mismatch`: same symbol, local
 signed size != venue size; `local_position_only`: local symbol the venue is flat
-on; `venue_position_only`: venue symbol absent locally or local size 0). Zero-size
-rows on either side are flat and ignored. The report never overwrites local state;
+on; `venue_position_only`: venue symbol absent locally or local size 0) and the
+fill diffs (`fill_mismatch`: local `filled_size` vs the venue's own `user_fills`
+summed per oid/cloid, plus venue fills with no local order — a fabricated ack
+aggregate the venue never traded). The fill check is bounded to the venue's recent
+fills window. Zero-size rows on either side are flat and ignored. The report never
+overwrites local state;
 `app.exec.reconcile.resolve_positions` (CLI `--adopt-positions --reason ...`) is the
 audited adoption path: it sets each local `positions` row to the venue's signed
 size/entry (a symbol the venue is flat on is kept at 0), appends one
@@ -63,10 +67,16 @@ are written, and the executor returns `deferred`. `PaperVenue.verify_ack = False
 its ack IS the fill.
 
 Kill-switch cancellation runs through the same state machine (conditional UPDATE +
-`order_events`), including paper orders that are still in flight. Fill ingestion for
-resting/partial orders (`ingest_order`) applies venue fills and moves positions in the
-same transaction, and (re)sizes the reduce-only stop to `filled_size`; the stop is
-placed on the first fill when the entry has not traded yet.
+`order_events`), including paper orders that are still in flight. Fills are ingested
+**before and after** the venue cancel, so a fill that lands in the instant of the
+cancel is applied instead of orphaned. A mainnet cancel pass needs a live operator
+unlock (the same lock the executor honours) or it refuses before any venue call.
+Fill ingestion for resting/partial orders (`ingest_order`) applies venue fills and
+moves positions in the same transaction, and (re)sizes the reduce-only stop to
+`filled_size`; the stop is placed on the first fill when the entry has not traded
+yet. When the venue reports its own fills they are the record: the filled total is
+the venue sum, and a locally fabricated ack aggregate is only a fallback for a
+venue with no per-fill detail.
 
 `checked` is only reachable with a persisted `GateVerdict(verdict=pass)` — and in
 execution the gate is **re-run immediately before submit**, so the pass that
@@ -124,7 +134,12 @@ The executor reads them — a paper fill and the latency sample never re-read
 `approvals.claimed_at` is the single-execution guard: the executor claims an
 already-approved ticket with one conditional UPDATE (`status='approved' AND
 claimed_at IS NULL`), so exactly one caller wins. The executor never approves a
-ticket itself.
+ticket itself. A claim is a **lease**: when execution refuses before anything
+reaches the venue (re-gate reject, kill engage, network mismatch, PM reject, no
+usable venue/size) `app.risk.approvals.release` clears `claimed_at` — the ticket
+stays `approved` and the release is audited (`approval_claim_released`) so an
+operator can retry. It is never released once an order row exists, i.e. never
+after a submit.
 
 `network_unlocks` is the only path past `locked: true` in
 `config/risk.mainnet.yaml`: gate check 2 passes only while a non-expired row
@@ -157,6 +172,10 @@ Execution invariants:
   cloid) and rest on the venue as reduce-only trigger orders. The trigger price is
   rounded to the venue's tick at the adapter boundary (`sz_decimals`) or the submit
   is refused with a `RoundError` — an unrounded trigger never reaches the venue.
+  Rounding is **side-aware** (`hyperliquid.round_price_side`): a buy limit and a
+  buy trigger floor, a sell limit and a sell trigger ceil, quantised to the coarser
+  of the venue's two rules (5 significant figures, `6 - szDecimals` decimals). A
+  price is never rounded in the trader's favour.
   A rejected stop is recoverable without a second entry:
   `python -m app.exec.runner --ensure-stop <order_id>` re-runs the same placement
   path for a `filled` entry (one live stop at `filled_size`; idempotent, a rejected
@@ -164,6 +183,8 @@ Execution invariants:
   kill switch).
 * `fills` and the `positions` movement are written in the same transaction as
   the state transition: the gate can never read an exposure a fill did not make.
+  The paired `audit_log` entry is written inside that same transaction
+  (`transition(..., audit_entry=...)`), so an audit failure rolls the move back.
 
 ## Pydantic schemas (backend/app/contracts.py)
 
@@ -318,6 +339,11 @@ config/models.yaml         # profile: free|paid, provider adapters, per-role ove
 ```
 
 Required env (see `.env.example`): `DATABASE_URL`, `VENUE=hyperliquid`, `NETWORK=paper`, `MODEL_PROFILE=free`, `HL_TESTNET_*`, `HL_MAINNET_*`, `FREE_LLM_*`, `PAID_LLM_*`, `ALERT_WEBHOOK_URL`, `APP_SECRET`.
+
+`ALERT_WEBHOOK_URL` is optional: with no URL the alert channel is silent, and a
+failing webhook is logged, never raised (it cannot block a trade). Logs are one
+JSON line per record (`app/logs.py`) and carry `run_id`, `order_id` and `network`
+when the code path knows them; no key is ever formatted.
 
 `HL_{TESTNET,MAINNET}_ACCOUNT_ADDRESS` is the **master** account (`userRole: "user"`), `HL_{TESTNET,MAINNET}_API_WALLET_KEY` the **agent** signer it authorizes: `/info` reads use the master, writes are signed by the agent and execute on the master. `build_venue` fails closed (`VenueError`) when the configured address is an agent or the signer is not that master's agent.
 
