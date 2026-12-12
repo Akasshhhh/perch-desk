@@ -123,6 +123,26 @@ places a venue order, and exits non-zero on any failure. See `evals/README.md` a
 The backend suite skips DB tests cleanly when Postgres is not reachable; CI runs
 them against a service container.
 
+## Testnet evidence (Hyperliquid, testnet only)
+
+Public **master** account (the agent signer trades on its behalf; no mainnet access):
+`0xf5FD0711ABc0E3e5907Cd2B20D0F3974aac877A9`
+
+A completed round trip on 2026-12-12 (verifiable through the Hyperliquid testnet API,
+`{"type":"userFills","user":<address>}`):
+
+| Step | Venue ids | Detail |
+| --- | --- | --- |
+| Entry | oid `67017050220`, fill tid `315638913829913` | BTC 0.00103 @ 48155 |
+| Protective stop | oid `67018716088` | Stop Market trigger 47235, reduce-only |
+| Partial close | oid `67019032962`, fill tid `819982621191582` | 0.00051 @ 48207 |
+| Kill switch | — | stop cancelled, open orders 0 |
+| Flatten | — | remaining position + dust closed; account flat |
+| Reconciliation | row id 5 | orders and positions, no diffs |
+
+Mainnet is locked by default and no mainnet order was placed. See
+`docs/TEST-REPORT-2026-12-12.md` for the full log and the two corrections.
+
 ## What AI helped with, and where it was wrong
 
 Built with an agent team (architect / backend / UI-QA) under a shared
