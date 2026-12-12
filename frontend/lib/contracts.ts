@@ -296,6 +296,7 @@ export interface ChatTurn {
   confirm: ChatConfirm | null;
   refusal: string | null;
   data_missing: string[];
+  injection_flagged?: boolean;
   profile: string;
   model: string;
   usage: {

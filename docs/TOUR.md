@@ -251,6 +251,7 @@ Every important function in the project, with its purpose. **Each slice appends 
 - `ChatPlan` / `ChatAnswer` — `engine.py:53,62` — phase 1 may call read tools or propose a write intent; phase 2 has a single `answer` field, so tool output can never produce a tool call or a card.
 - `run_turn` — `engine.py:151` — guard → plan → execute tools → fenced news → grounded answer → deterministic `Sources:` footer → record `chat_turns` (profile, model, tokens, cost, latency).
 - `_fence_news` — `engine.py:125` — poisoned headlines stay inside `<untrusted_news>` in the phase-2 prompt.
+- verbatim-poison guard — `engine.py:249` — if a news answer itself reads as a forbidden instruction (a 7B model copying the headline, seen live), it is replaced with a safe report and `injection_flagged` is set.
 - `_record` — `engine.py:136` — per-turn token/cost ledger.
 
 ### Confirm cards — `backend/app/chat/confirm.py`

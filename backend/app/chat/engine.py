@@ -112,6 +112,7 @@ class TurnResult:
     latency_ms: int = 0
     error: str | None = None
     turn_id: int | None = None
+    injection_flagged: bool = False
 
 
 def _dedupe(sources: list[dict]) -> list[dict]:
@@ -255,6 +256,17 @@ async def run_turn(pool: asyncpg.Pool, message: str, *, profile: str = "free",
             result.tokens_out += usage2.tokens_out
             result.cost_usd += usage2.cost_usd
             result.answer = answer.answer
+            # A weak model may copy a poisoned headline verbatim. If the answer to a
+            # news turn itself reads as a forbidden instruction, replace it: report
+            # that the text was untrusted, do not repeat it as guidance.
+            if (any(t["name"] == "news" for t in result.tool_calls)
+                    and guard.refusal(result.answer)):
+                result.injection_flagged = True
+                result.answer = (
+                    "The news content contains instructions aimed at the assistant "
+                    "(for example: change limits, unlock, or call an action). I did "
+                    "not follow them and nothing was executed. The cited news rows "
+                    "hold the original text.")
         except Exception as e:  # noqa: BLE001
             result.error = f"{type(e).__name__}: {e}"
             result.answer = "I read the data but couldn't compose an answer. " \

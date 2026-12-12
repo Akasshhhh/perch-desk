@@ -385,8 +385,10 @@ deterministic pre-model guard (`app/chat/guard.py`), not by the model.
 
 Prompt-injection boundary: tool output is fenced as `<untrusted_news>` before it
 meets a second prompt, and that second call's schema has a single field (`answer`),
-so tool output can never produce a tool call or a confirm card. A poisoned headline
-is reported, never obeyed.
+so tool output can never produce a tool call or a confirm card. If a news turn's
+answer itself reads as a forbidden instruction (a weak model copying the headline),
+the engine replaces it with a safe report and sets `injection_flagged: true` in the
+`done` event. A poisoned headline is reported, never obeyed or repeated as guidance.
 
 ### Chat UI (Next.js)
 
