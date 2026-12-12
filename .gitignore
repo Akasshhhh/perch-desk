@@ -26,3 +26,6 @@ spec.txt
 *.sqlite
 *.db
 pgdata/
+
+# macOS
+.DS_Store

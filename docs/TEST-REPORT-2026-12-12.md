@@ -164,6 +164,51 @@ flat at 500.0 USDC every time and no local position was left behind.
 5. Operator resolution (`--resolve-order ... --state expired --reason ...`) added for audited
    divergence cleanup; `filled -> expired` is the single operator-only edge.
 
+### CORRECTION — the venue was never inconsistent; it was an account-identity bug
+
+The earlier section (retained below for the audit trail) concluded the testnet ledger was
+broken. That was wrong. The configured `HL_TESTNET_ACCOUNT_ADDRESS` was the **API agent**
+`0x5632…39d2`, not its **master** `0xf5fd…77A9`:
+
+```
+userRole(0x5632…) -> {"role":"agent","data":{"user":"0xf5fd0711…77a9"}}
+userRole(0xf5fd…) -> {"role":"user"}
+```
+
+Orders signed by the agent execute on the **master**; every `/info` read used the **agent**
+address, which returns empty account data. That single mismatch explains `unknownOid`, zero
+fills, empty open orders and an unchanged balance. Once the account address was corrected to
+the master, `/exchange`, `orderStatus`, `user_fills` and `user_state` agreed on every action.
+A fail-closed identity guard now refuses to build a venue when the account is an agent.
+
+Two further app bugs surfaced during the corrected live run and were fixed:
+`/info orderStatus` arrives **nested** (`{"order":{"order":{...},"status":"filled"}}`) and was
+read flat (a real fill looked `ack_unverified`); and the protective stop sent its **raw**
+stop price as `triggerPx` (`47235.02`, while BTC allows one decimal), so the venue rejected it.
+Triggers are now rounded at the adapter boundary and `--ensure-stop` recovers a filled entry
+without a second entry.
+
+### Final successful testnet round trip (master `0xf5fd…77A9`, agent `0x5632…39d2`)
+
+| Step | Venue evidence |
+|---|---|
+| Entry | limit 48199 IOC, filled 0.00103 BTC @ 48155, oid `67017050220`, tid `315638913829913` |
+| Protective stop | Stop Market, trigger **47235.0**, reduce-only, size 0.00103, oid `67018716088` |
+| Leverage | venue set to **1x cross** (was default 20x) |
+| Partial close | 0.00051 @ 48207, oid `67019032962`, tid `819982621191582`; position 0.00052 |
+| Kill switch | `--engage --apply` cancelled the stop; venue `open_orders` → 0 |
+| Reconcile | `reconciliations` id 5: all order diffs empty |
+| Flatten | remaining position sold; 0.00001 dust closed reduce-only |
+| Final | **positions `[]`, open orders `0`**, account flat |
+
+Reconciliation was also extended to diff **positions**, not only orders (an order-clean run had
+hidden a local 0.00001 dust against a flat venue); `--adopt-positions --reason ...` is the
+audited adoption path. Final reconcile: all seven diff lists empty.
+
+Remaining unproven C4 item: a **mainnet** account read, which requires a mainnet key that is
+deliberately not configured; refuse-while-locked is proven with zero keys.
+
+### Historical note (superseded by the correction above)
 ### Blocker: testnet `/exchange` acks are not reflected in `/info`
 Raw SDK diagnostic (bypassing app parsing), valid integer tick, $10.59 BTC IOC:
 
