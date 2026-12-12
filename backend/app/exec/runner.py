@@ -153,6 +153,7 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
                              reason=f"ticket_changed_after_claim: ticket is "
                                     f"{ticket['status'] if ticket else 'missing'}")
 
+
     intent = await approvals.load_intent(pool, run_id)
     if intent.intent_id != intent_id:
         return await _refuse(pool, intent_id, run_id, network=network,
@@ -416,7 +417,11 @@ async def _absorb(pool: asyncpg.Pool, order_id: UUID, *, venue: Venue, network: 
     vstatus, oid = _venue_truth(status)
     fill_rows = _fill_rows(fills, row["cloid"], network, row["symbol"], row["side"])
     venue_total = sum((f["size"] for f in fill_rows), Decimal(0))
-    filled_total = max(venue_total, Decimal(row["filled_size"] or 0))
+    # The venue's own fill set is the record when it has one. `max()` let a locally
+    # fabricated ack aggregate (a bigger number the venue never traded) mark an order
+    # `filled` while the venue's fills were partial; the aggregate is a fallback for
+    # a venue with no per-fill detail, never a floor under the venue's total.
+    filled_total = venue_total if fill_rows else Decimal(row["filled_size"] or 0)
 
     if errors and not fill_rows:
         # Defer: leave the state alone, keep the cloid in play, surface the reason.
@@ -734,11 +739,26 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
                            if live["price"] is not None else None)
     if live is not None:
         # The position grew: cancel the resting stop, then terminal-ise its row.
+        # A `False` from the venue is a FAILED cancel, exactly like an exception: the
+        # old stop is still live on the venue, so keeping the row live is the only
+        # honest state. Terminalising it anyway would hide a live order behind a
+        # `cancelled` row and place a SECOND stop next to it.
+        cancel_error = None
         try:
-            await venue.cancel(live["cloid"], parent["symbol"])
+            cancelled = await venue.cancel(live["cloid"], parent["symbol"])
+            if not cancelled:
+                cancel_error = "venue refused the stop cancel"
         except (TimeoutError, OSError, VenueError):
             log.exception("stop cancel failed for %s", live["cloid"])
-            # Keep the live row: never leave the position naked.
+            cancel_error = "stop cancel raised"
+        if cancel_error is not None:
+            async with pool.acquire() as conn:
+                await audit(conn, actor=actor, actor_type="system",
+                            action="stop_cancel_failed", network=network, run_id=run_id,
+                            order_id=live["id"],
+                            payload={"cloid": live["cloid"], "reason": cancel_error,
+                                     "new_size": str(filled)})
+            # Keep the live row: never leave the position naked, never double-place.
             return StopOutcome(order_id=live["id"], state=live["state"],
                                size=Decimal(live["size"]),
                                trigger_price=Decimal(live["price"])
@@ -802,9 +822,22 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
         return StopOutcome(order_id=stop_id, created=True, state="rejected",
                            size=filled, trigger_price=stop_px_rounded, ack=ack)
     to_state, state_reason = om.next_state_for_ack(ack, tif="Gtc", size=filled)
+    # A stop that FILLS on submission (a trigger the market had already crossed) is a
+    # real reduce-only exit: the fill row and the position movement land in the same
+    # transaction as the state, or the local position stays long behind a `filled`
+    # stop and the venue holds nothing. `<cloid>:0` is the ack aggregate a later
+    # venue fill set supersedes, exactly as on the entry path.
+    stop_fill = None
+    if ack.filled_size and Decimal(ack.filled_size) > 0:
+        stop_fill = {"network": network, "symbol": parent["symbol"], "side": stop_side,
+                     "price": Decimal(ack.avg_price) if ack.avg_price is not None
+                     else stop_px_rounded,
+                     "size": Decimal(ack.filled_size),
+                     "fee_usd": Decimal(ack.fee_usd or 0),
+                     "venue_fill_id": ack.venue_fill_id or f"{cloid}:0"}
     await om.transition(pool, stop_id, to_state, reason=state_reason or "stop_resting",
                         payload={"venue_oid": ack.venue_oid, "stop": str(stop_px_rounded)},
-                        sets={"venue_oid": ack.venue_oid})
+                        sets={"venue_oid": ack.venue_oid}, fill=stop_fill)
     async with pool.acquire() as conn:
         await audit(conn, actor=actor, actor_type="system", action="stop_placed",
                     network=network, run_id=run_id, order_id=stop_id,

@@ -2267,3 +2267,88 @@ async def test_opening_order_sets_the_intent_leverage_and_a_reduce_never_does(
         {"position": {"coin": "BTC", "leverage": {"type": "cross", "value": 1}}}]}
     await v.submit(order(leverage=Decimal("1")))
     assert calls == [(1, "BTC")]
+
+
+# --- third audit: a failed stop cancel, a filled stop, the venue's own totals --
+
+
+class StopFillsVenue(FakeVenue):
+    """A trigger the market had already crossed: the stop FILLS on submission."""
+
+    async def submit(self, order):
+        if order.trigger_price is not None:
+            self.submits.append(order)
+            return VenueAck(accepted=True, ack_ts=datetime.now(tz=UTC),
+                            filled_size=order.size, avg_price=Decimal("95"),
+                            fee_usd=Decimal("0.1"), venue_fill_id=f"{order.cloid}:0")
+        return await super().submit(order)
+
+
+async def _partially_filled_entry(pool, filled: str = "2"):
+    """An entry that filled `filled` of 5, with its own reduce-only stop resting."""
+    _run_id, intent = await seed_run(pool, with_ticket=False, notional="500")
+    await pool.execute(
+        "INSERT INTO approvals (intent_id, run_id, status) VALUES ($1,$2,'approved')",
+        intent.intent_id, intent.run_id)
+    first = await execute_approved(pool, intent.intent_id,
+                                   venue=FakeVenue(fill_size=Decimal(filled)))
+    assert first.state == "partially_filled"
+    return first
+
+
+async def test_a_refused_stop_cancel_keeps_the_live_stop_and_places_nothing(pool):
+    """S1: `cancel()` returning False used to still cancel the local row and place a
+    second live stop — two venue stops behind one position, one of them unrecorded."""
+    first = await _partially_filled_entry(pool)
+    later = FakeVenue(venue_status="filled",
+                      venue_fills=[{"tid": "r1", "px": "100", "sz": "2", "fee": "0.1"},
+                                   {"tid": "r2", "px": "100", "sz": "3", "fee": "0.1"}],
+                      cancel_ok=False)
+
+    out = await exec_runner.ingest_order(pool, first.order_id, venue=later)
+    assert out.state == "filled"
+
+    stops = await pool.fetch(
+        """SELECT id, cloid, state, size FROM orders
+            WHERE parent_order_id=$1 AND order_role='stop'""", first.order_id)
+    assert len(stops) == 1                                  # no second stop placed
+    assert stops[0]["state"] == "acknowledged"              # still live on the venue
+    assert later.cancelled == [stops[0]["cloid"]]
+    assert later.submits == []                              # place nothing
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='stop_cancel_failed'") == 1
+
+
+async def test_a_stop_that_fills_reduces_the_position_and_writes_a_fill(pool):
+    """S2: a stop ack that fills is a real exit; recording only the state left the
+    local position long while the venue held nothing."""
+    _run_id, intent = await seed_run(pool, notional="500")
+    res = await execute_approved(pool, intent.intent_id, venue=StopFillsVenue())
+    assert res.state == "filled"
+
+    stop = await pool.fetchrow(
+        """SELECT id, state, filled_size, reduce_only FROM orders
+            WHERE parent_order_id=$1 AND order_role='stop'""", res.order_id)
+    assert stop["state"] == "filled" and stop["reduce_only"] is True
+    assert Decimal(stop["filled_size"]) == 5
+    assert await pool.fetchval("SELECT count(*) FROM fills WHERE order_id=$1",
+                               stop["id"]) == 1
+    pos = await pool.fetchrow(
+        "SELECT size FROM positions WHERE network=$1 AND symbol='BTC'", NET)
+    assert Decimal(pos["size"]) == 0                        # the exit flattened the long
+
+
+async def test_a_fabricated_aggregate_never_marks_a_partial_venue_fill_filled(pool):
+    """S3: `max(venue_total, local filled_size)` let a locally fabricated aggregate
+    mark `filled` while the venue's own fills covered part of the order."""
+    first = await _partially_filled_entry(pool)
+    # the ack aggregate claims the whole order locally; the venue traded part of it
+    await pool.execute("UPDATE orders SET filled_size=5 WHERE id=$1", first.order_id)
+    later = FakeVenue(venue_status="open",
+                      venue_fills=[{"tid": "p1", "px": "100", "sz": "1.5", "fee": "0.1"}])
+
+    out = await exec_runner.ingest_order(pool, first.order_id, venue=later)
+    assert out.state == "partially_filled"                  # the venue's total decides
+    assert Decimal(await pool.fetchval(
+        "SELECT filled_size FROM orders WHERE id=$1", first.order_id)) == Decimal("1.5")
+
