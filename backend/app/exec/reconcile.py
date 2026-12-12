@@ -169,6 +169,14 @@ async def cancel_open_orders(pool: asyncpg.Pool, network: str, *,
               "cancelled": [], "failed": [], "skipped": []}
     if not apply:
         return report
+    if network == "mainnet":
+        # A cancel is a venue WRITE: the same lock the executor and `ensure_stop`
+        # honour. Refuse before any client is built or any call is made.
+        from app.risk.unlock import is_unlocked
+
+        if not await is_unlocked(pool, network):
+            raise VenueError("mainnet is locked: operator unlock required before a "
+                             "venue cancel pass")
     if venue is None:
         # Paper builds a PaperVenue too: cancelling by cloid is the same call on
         # every target, and paper's own cancel is what the in-process mirror is.
@@ -202,13 +210,27 @@ async def cancel_open_orders(pool: asyncpg.Pool, network: str, *,
                     report["failed"].append({"cloid": row["cloid"],
                                              "reason": "venue refused cancel"})
                     continue
-                # Every non-terminal state has a `cancelled` edge (intent/checked/
-                # submitted included): a kill reaches an in-flight order, not just a
-                # resting one — one conditional UPDATE + event per row.
-                await om.transition(pool, row["id"], "cancelled", reason=reason,
-                                    payload={"actor": actor, "cloid": row["cloid"],
-                                             "from_state": row["state"]})
-                report["cancelled"].append(row["cloid"])
+                # A fill can land in the instant the cancel does: ingest AFTER the
+                # cancel too, so that fill is applied instead of orphaned behind a
+                # `cancelled` row. Ingest may itself terminalise the row (a fill that
+                # completed it) — then there is nothing left to cancel.
+                await ingest_order(pool, row["id"], venue=venue, actor=actor)
+                row = await pool.fetchrow(
+                    """SELECT id, cloid, symbol, state, order_role, reduce_only,
+                              stop_price, filled_size FROM orders WHERE id=$1""",
+                    row["id"])
+                if row["state"] in om.TERMINAL:
+                    report["skipped"].append(
+                        {"cloid": row["cloid"],
+                         "reason": f"{row['state']} during the cancel; nothing to cancel"})
+                else:
+                    # Every non-terminal state has a `cancelled` edge (intent/checked/
+                    # submitted included): a kill reaches an in-flight order, not just
+                    # a resting one — one conditional UPDATE + event per row.
+                    await om.transition(pool, row["id"], "cancelled", reason=reason,
+                                        payload={"actor": actor, "cloid": row["cloid"],
+                                                 "from_state": row["state"]})
+                    report["cancelled"].append(row["cloid"])
             if (row["order_role"] == "entry" and not row["reduce_only"]
                     and row["stop_price"] and Decimal(row["filled_size"] or 0) > 0):
                 holding.append(row["id"])
