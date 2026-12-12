@@ -204,10 +204,3 @@ class PMDecision(BaseModel):
             raise ValueError(f"{self.action} requires final_notional_usd")
         return self
 
-
-SCHEMAS_BY_ROLE: dict[str, type[BaseModel]] = {
-    "market_analyst": AnalystReport, "derivs_analyst": AnalystReport,
-    "news_analyst": AnalystReport, "bull": DebateTurn, "bear": DebateTurn,
-    "judge": JudgeVerdict, "trader": TraderPlan, "risk_aggressive": RiskStance,
-    "risk_neutral": RiskStance, "risk_conservative": RiskStance, "pm": PMDecision,
-}

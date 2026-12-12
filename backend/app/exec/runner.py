@@ -43,6 +43,7 @@ from app.exec.hyperliquid import RoundError, check_min_notional, parse_order_sta
 from app.exec.hyperliquid import round_price as _rp
 from app.exec.hyperliquid import round_price_side as _rps
 from app.exec.hyperliquid import round_size as _rs
+from app.exec.reconcile import _dec  # one numeric normaliser for the venue's strings
 from app.exec.venue import Venue, VenueAck, VenueError, VenueOrder, build_venue
 from app.risk import approvals
 from app.risk.audit import audit
@@ -312,13 +313,6 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
         stop = await _sync_stop(pool, venue, order_id, network=network, run_id=run_id)
         result.stop_order_id = stop.order_id if stop is not None else None
     return result
-
-
-def _dec(v) -> Decimal | None:
-    try:
-        return Decimal(str(v))
-    except (TypeError, ValueError):
-        return None
 
 
 def _venue_truth(status: dict | None) -> tuple[str | None, str | None]:

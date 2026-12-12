@@ -99,7 +99,6 @@ class PaperVenue:
             slippage_bps if slippage_bps is not None else settings.paper_slippage_bps)
         self._sz = dict(sz_decimals or PAPER_SZ_DECIMALS)
         self.resting: dict[str, VenueOrder] = {}   # what the paper "venue" holds live
-        self.cancelled: list[str] = []
 
     async def sz_decimals(self, symbol: str) -> int:
         return self._sz[symbol]
@@ -138,7 +137,6 @@ class PaperVenue:
         """Cancel a resting paper order by cloid. Paper state lives in `orders`,
         so this is the in-process mirror of the venue cancel the kill pass makes."""
         self.resting.pop(cloid, None)
-        self.cancelled.append(cloid)
         return True
 
     async def open_orders(self) -> list[dict]:

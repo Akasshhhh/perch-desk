@@ -1,7 +1,5 @@
 """Postgres bootstrap: pool + idempotent schema apply. asyncpg only — no ORM."""
-import asyncio
 import importlib.resources
-from collections.abc import Awaitable
 
 import asyncpg
 
@@ -35,38 +33,4 @@ async def init_db(database_url: str = "") -> asyncpg.Pool:
     return pool
 
 
-async def wait_for_db(database_url: str = "", timeout_s: float = 30.0) -> None:
-    """Wait for postgres at startup (docker compose db healthcheck race)."""
-    async def _try() -> bool:
-        try:
-            conn = await connect(database_url)
-            await conn.close()
-            return True
-        except (OSError, asyncpg.PostgresError):
-            return False
-
-    deadline = asyncio.get_running_loop().time() + timeout_s
-    while asyncio.get_running_loop().time() < deadline:
-        if await _try():
-            return
-        await asyncio.sleep(0.5)
-    raise TimeoutError("postgres not reachable")
-
-
-async def fetchval(pool: asyncpg.Pool, sql: str, *args: object) -> object:
-    async with pool.acquire() as conn:
-        return await conn.fetchval(sql, *args)
-
-
-async def fetch(pool: asyncpg.Pool, sql: str, *args: object) -> list[asyncpg.Record]:
-    async with pool.acquire() as conn:
-        return await conn.fetch(sql, *args)
-
-
-async def execute(pool: asyncpg.Pool, sql: str, *args: object) -> str:
-    async with pool.acquire() as conn:
-        return await conn.execute(sql, *args)
-
-
-def run(coro: Awaitable[object]) -> object:
-    return asyncio.run(coro)
+__all__ = ["apply_schema", "connect", "create_pool", "dsn", "init_db"]

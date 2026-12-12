@@ -11,8 +11,7 @@ transaction — the gate must never read a position the fill did not produce.
 """
 import hashlib
 import json
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
@@ -85,20 +84,6 @@ async def next_attempt(pool: asyncpg.Pool, intent_id: UUID, role: str,
 
 def allowed_from(to_state: str) -> list[str]:
     return [f for f, tos in TRANSITIONS.items() if to_state in tos]
-
-
-@dataclass
-class OrderRow:
-    id: UUID
-    network: str
-    intent_id: UUID
-    symbol: str
-    side: str
-    size: Decimal
-    state: str
-    cloid: str
-    order_role: str
-    filled_size: Decimal
 
 
 async def insert_order(conn: asyncpg.Connection, *, intent_id: UUID, run_id: UUID | None,
@@ -391,13 +376,9 @@ def is_terminal(state: str) -> bool:
     return state in TERMINAL
 
 
-def now() -> datetime:
-    return datetime.now(tz=UTC)
-
-
 __all__ = [
-    "TERMINAL", "TRANSITIONS", "DuplicateOrder", "IllegalTransition", "OrderRow",
-    "OrderState", "allowed_from", "apply_fill", "apply_fills", "derive_cloid",
-    "drop_fabricated_fills", "insert_order", "is_fabricated", "is_terminal",
-    "next_attempt", "next_state_for_ack", "open_local_orders", "transition",
+    "TERMINAL", "TRANSITIONS", "DuplicateOrder", "IllegalTransition", "OrderState",
+    "allowed_from", "apply_fill", "apply_fills", "derive_cloid", "drop_fabricated_fills",
+    "insert_order", "is_fabricated", "is_terminal", "next_attempt", "next_state_for_ack",
+    "open_local_orders", "transition",
 ]
