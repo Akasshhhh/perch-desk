@@ -60,7 +60,7 @@ async def load_intent(pool: asyncpg.Pool, run_id: UUID) -> OrderIntent:
     rows = await pool.fetch(
         """SELECT stage, content FROM agent_outputs
             WHERE run_id=$1 AND stage = ANY($2::text[])
-            ORDER BY created_at DESC""", run_id, list(INTENT_STAGES))
+            ORDER BY created_at DESC, id DESC""", run_id, list(INTENT_STAGES))
     if not rows:
         raise ApprovalError(f"no intent artifact for run {run_id}")
     base: OrderIntent | None = None
@@ -79,7 +79,7 @@ async def load_intent(pool: asyncpg.Pool, run_id: UUID) -> OrderIntent:
               AND base.stage = ANY('{intent,intent_edited}')
             WHERE res.run_id=$1 AND res.stage='intent_resized'
               AND res.created_at > base.created_at
-            ORDER BY res.created_at DESC LIMIT 1""", run_id)
+            ORDER BY res.created_at DESC, res.id DESC LIMIT 1""", run_id)
     if resize is not None and resize["content"]:
         c = json.loads(resize["content"]) if isinstance(resize["content"], str) \
             else resize["content"]
