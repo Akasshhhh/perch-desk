@@ -21,6 +21,7 @@ from app.agents.persist import insert_agent_output, insert_decision, insert_run
 from app.agents.providers import Usage
 from app.config import settings
 from app.contracts import GateMode, OrderIntent
+from app.exec import hyperliquid as hl
 from app.exec import orders as om
 from app.exec import reconcile as rec
 from app.exec import runner as exec_runner
@@ -136,7 +137,7 @@ class FakeVenue:
                         avg_price=None if self.no_price else Decimal("100"),
                         fee_usd=Decimal("0.35"), venue_fill_id=f"{order.cloid}:0")
 
-    async def cancel(self, cloid: str) -> bool:
+    async def cancel(self, cloid: str, symbol: str = "") -> bool:
         self.cancelled.append(cloid)
         return self.cancel_ok
 
@@ -1468,3 +1469,44 @@ async def test_kill_cancel_ingests_the_partial_fill_before_cancelling(pool, monk
         "SELECT count(*) FROM orders WHERE state IN ('submitted','acknowledged',"
         "'partially_filled') AND order_role='entry'") == 0
 
+
+
+# --- the cloid's SDK boundary (the live AttributeError) -----------------------
+
+
+def test_sdk_cloid_is_typed_and_the_coin_reaches_cancel():
+    """Live bug: `app/exec/hyperliquid.py` handed the SDK a plain `str`, and its
+    signer calls `cloid.to_raw()` -> AttributeError before a byte was signed.
+    Both order and cancel must hand over a `Cloid`; our string form is internal.
+    """
+    from hyperliquid.utils.types import Cloid
+
+    seen: dict = {}
+
+    class FakeExchange:
+        def order(self, **kw):
+            seen["order"] = kw
+            return {"status": "ok",
+                    "response": {"data": {"statuses": [{"resting": {"oid": 7}}]}}}
+
+        def cancel_by_cloid(self, name, cloid):
+            seen["cancel"] = (name, cloid)
+            return {"status": "ok"}
+
+    cloid = "0x" + "ab" * 16
+    ex = FakeExchange()
+    hl.place_order(ex, symbol="BTC", is_buy=True, size=Decimal("1"),
+                   limit_price=Decimal("100"), cloid=cloid)
+    hl.cancel_by_cloid(ex, "BTC", cloid)
+
+    sent = seen["order"]["cloid"]
+    assert isinstance(sent, Cloid), type(sent)          # not a str
+    assert sent.to_raw() == cloid                       # round-trips unchanged
+    name, cancel_cloid = seen["cancel"]
+    assert name == "BTC"                                # the SDK resolves this to an asset
+    assert isinstance(cancel_cloid, Cloid), type(cancel_cloid)
+    assert cancel_cloid.to_raw() == cloid
+    # the bug class itself: the SDK's signer does dict["cloid"].to_raw(), and the
+    # internal string form has no such method — which is why the wrap must exist.
+    with pytest.raises(AttributeError):
+        {"cloid": cloid}["cloid"].to_raw()

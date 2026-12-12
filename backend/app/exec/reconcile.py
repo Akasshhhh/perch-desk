@@ -132,7 +132,8 @@ async def cancel_open_orders(pool: asyncpg.Pool, network: str, *,
             # Re-read: an earlier row in this pass may have moved it (a stop resize
             # cancels the old stop), and a stale snapshot must not be double-handled.
             row = await pool.fetchrow(
-                """SELECT id, cloid, state, order_role, reduce_only, stop_price, filled_size
+                """SELECT id, cloid, symbol, state, order_role, reduce_only, stop_price,
+                          filled_size
                      FROM orders WHERE id=$1""", snap["id"])
             if row is None or row["state"] in om.TERMINAL:
                 report["skipped"].append({"cloid": snap["cloid"],
@@ -142,14 +143,15 @@ async def cancel_open_orders(pool: asyncpg.Pool, network: str, *,
             if row["state"] in ("submitted", "acknowledged", "partially_filled"):
                 await ingest_order(pool, row["id"], venue=venue, actor=actor)
                 row = await pool.fetchrow(
-                    """SELECT id, cloid, state, order_role, reduce_only, stop_price,
-                              filled_size FROM orders WHERE id=$1""", row["id"])
+                    """SELECT id, cloid, symbol, state, order_role, reduce_only,
+                              stop_price, filled_size FROM orders WHERE id=$1""",
+                    row["id"])
                 if row["state"] in om.TERMINAL:
                     report["skipped"].append(
                         {"cloid": row["cloid"],
                          "reason": f"{row['state']} after fill ingest; nothing to cancel"})
             if row["state"] not in om.TERMINAL:
-                if not await venue.cancel(row["cloid"]):
+                if not await venue.cancel(row["cloid"], row["symbol"]):
                     report["failed"].append({"cloid": row["cloid"],
                                              "reason": "venue refused cancel"})
                     continue

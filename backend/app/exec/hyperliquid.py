@@ -115,6 +115,21 @@ def parse_order_response(res: object) -> dict:
     return out
 
 
+def sdk_cloid(cloid: str | None = None):
+    """The cloid is a VENUE-FACING TYPED VALUE, not a string.
+
+    `hyperliquid.exchange` signs `order["cloid"].to_raw()` / `cancel["cloid"].to_raw()`,
+    so a plain `str` raises `AttributeError: 'str' object has no attribute 'to_raw'`
+    before a single byte is signed. Our DB/persisted form stays a `str`; every value
+    handed to the SDK is wrapped here, the one place that crosses the boundary.
+    """
+    if cloid is None:
+        return None
+    from hyperliquid.utils.types import Cloid
+
+    return Cloid(cloid)
+
+
 def place_order(exchange, *, symbol: str, is_buy: bool, size: Decimal,
                 limit_price: Decimal, tif: str | None = None,
                 trigger_price: Decimal | None = None, reduce_only: bool = False,
@@ -127,12 +142,13 @@ def place_order(exchange, *, symbol: str, is_buy: bool, size: Decimal,
         order_type = {"limit": {"tif": tif or "Gtc"}}
     res = exchange.order(name=symbol, is_buy=is_buy, sz=float(size),
                          limit_px=float(limit_price), order_type=order_type,
-                         reduce_only=reduce_only, cloid=cloid)
+                         reduce_only=reduce_only, cloid=sdk_cloid(cloid))
     return parse_order_response(res)
 
 
 def cancel_by_cloid(exchange, symbol: str, cloid: str) -> dict:
-    return exchange.cancel_by_cloid(symbol, cloid)
+    """`symbol` is the venue's coin, not decoration: the SDK resolves it to an asset."""
+    return exchange.cancel_by_cloid(symbol, sdk_cloid(cloid))
 
 
 def open_orders(info, address: str) -> list[dict]:
@@ -159,5 +175,5 @@ __all__ = [
     "MIN_NOTIONAL_USD", "RoundError", "cancel_by_cloid", "check_min_notional",
     "make_exchange", "make_info", "open_orders", "order_status_by_cloid",
     "parse_order_response", "place_order", "round_price", "round_size",
-    "symbol_lock", "sz_decimals_by_symbol", "user_fills", "user_state",
+    "sdk_cloid", "symbol_lock", "sz_decimals_by_symbol", "user_fills", "user_state",
 ]

@@ -633,7 +633,7 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
     if live is not None:
         # The position grew: cancel the resting stop, then terminal-ise its row.
         try:
-            await venue.cancel(live["cloid"])
+            await venue.cancel(live["cloid"], parent["symbol"])
         except (TimeoutError, OSError, VenueError):
             log.exception("stop cancel failed for %s", live["cloid"])
             return live["id"]   # keep the live row: never leave the position naked

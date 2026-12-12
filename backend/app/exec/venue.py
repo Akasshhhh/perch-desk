@@ -62,7 +62,7 @@ class Venue(Protocol):
 
     async def sz_decimals(self, symbol: str) -> int: ...
     async def submit(self, order: VenueOrder) -> VenueAck: ...
-    async def cancel(self, cloid: str) -> bool: ...
+    async def cancel(self, cloid: str, symbol: str) -> bool: ...
     async def open_orders(self) -> list[dict]: ...
     async def positions(self) -> list[dict]: ...
     async def account(self) -> dict: ...
@@ -124,7 +124,7 @@ class PaperVenue:
                         filled_size=order.size, avg_price=fill_px, fee_usd=fee,
                         venue_fill_id=f"{order.cloid}:0")
 
-    async def cancel(self, cloid: str) -> bool:
+    async def cancel(self, cloid: str, symbol: str = "") -> bool:
         """Cancel a resting paper order by cloid. Paper state lives in `orders`,
         so this is the in-process mirror of the venue cancel the kill pass makes."""
         self.resting.pop(cloid, None)
@@ -247,11 +247,11 @@ class HyperliquidVenue:
             # a second partial fill is never lost to this id.
             venue_fill_id=f"{order.cloid}:0" if filled > 0 else None)
 
-    async def cancel(self, cloid: str) -> bool:
+    async def cancel(self, cloid: str, symbol: str) -> bool:
         if self.read_only:
             raise VenueError(f"{self.network} venue is read-only until an operator unlocks it")
         res = await asyncio.to_thread(hl.cancel_by_cloid, self._exchange_client(),
-                                      "", cloid)
+                                      symbol, cloid)
         return isinstance(res, dict) and res.get("status") == "ok"
 
     async def open_orders(self) -> list[dict]:
