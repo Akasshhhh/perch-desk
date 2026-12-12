@@ -23,16 +23,24 @@ Allowed transitions:
 
 ```
 intent -> checked -> submitted -> acknowledged -> partially_filled -> filled
-             |            |             |  |                              |
-             |            |             |  |-> cancelled                 |-> cancelled
-             |            |             |  |-> rejected                  |-> rejected
-             |            |             |  |-> expired                   |-> expired
-             |            |             |
-             |            |             |-> rejected / expired
-             |            |-> rejected / expired
-             |-> rejected
+   |          |            |             |  |                              |
+   |          |            |             |  |-> cancelled                 |-> cancelled
+   |          |            |             |  |-> rejected                  |-> rejected
+   |          |            |             |  |-> expired                   |-> expired
+   |          |            |             |
+   |          |            |             |-> rejected / expired
+   |          |            |-> rejected / expired
+   |          |-> rejected
+   |-> rejected
 submitted -> filled | partially_filled   # an ack may carry the fill itself
+intent | checked | submitted -> cancelled   # kill-switch cancel pass (pre-fill)
 ```
+
+Kill-switch cancellation runs through the same state machine (conditional UPDATE +
+`order_events`), including paper orders that are still in flight. Fill ingestion for
+resting/partial orders (`ingest_order`) applies venue fills and moves positions in the
+same transaction, and (re)sizes the reduce-only stop to `filled_size`; the stop is
+placed on the first fill when the entry has not traded yet.
 
 `checked` is only reachable with a persisted `GateVerdict(verdict=pass)` — and in
 execution the gate is **re-run immediately before submit**, so the pass that
