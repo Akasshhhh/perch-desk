@@ -143,3 +143,55 @@ Every important function in the project, with its purpose. **Each slice appends 
 3. `UPDATE audit_log SET actor='x'` → exception: history is immutable.
 4. Edit a pending ticket to a $999,999 notional → the gate rejects it, ticket stays pending — config wins.
 
+
+## C4 — Execution (paper / testnet / mainnet)
+
+### One venue interface — `app/exec/venue.py`
+- `Venue` protocol — `venue.py:74` — the only surface the executor and reconciler use: `sz_decimals`, `submit`, `cancel`, `open_orders`, `positions`, `account`, `order_status_by_cloid`.
+- `PaperVenue` — `venue.py:96` — fills against **the mark the gate evaluated**, passed in as `{symbol: (mark, mark_ts)}`, at a deterministic fee + slippage in bps. It never reads "latest". A trigger order rests; a limit only fills if the gate mark already crosses it.
+- `HyperliquidVenue` — `venue.py:258` — agent-wallet signing (`make_exchange`), per-symbol serialised submissions (leverage is account-wide per asset), and `read_only` refusing every write until an operator unlock exists.
+- `build_venue` — `venue.py:369` — builds a client for the **active network only**. Mainnet with no configured key raises; a mainnet client is never constructed with zero keys.
+- `load_credentials` — `venue.py:216` — reads only the active network's key and **fails closed if both key sets are present**: testnet and mainnet never share a process.
+
+### Venue rules — `app/exec/hyperliquid.py` *(pure math separated from the SDK)*
+- `round_price` / `round_size` — 5 significant figures and `6 - szDecimals` decimals; size **floors** (never rounds up risk).
+- `check_min_notional` — called **after** the size floor, on the rounded numbers: a size that floored below $10 is never submitted.
+- `parse_order_response` — normalises `resting` / `filled` / `error` replies into one shape.
+- `order_status_by_cloid` — the timeout path: ask the venue about *this* cloid instead of resubmitting.
+
+### Order state machine — `app/exec/orders.py`
+- `TRANSITIONS` — the full table, including `submitted -> filled/partially_filled` (an ack can carry the fill) and the B7 terminal paths.
+- `transition` — ONE conditional `UPDATE ... WHERE state = ANY(allowed_from)` + an `order_events` insert in a single transaction; a lost race raises `IllegalTransition`. Passing `fill=` also writes the fill **and moves the position in the same transaction** — the gate can never read an exposure the fill did not produce.
+- `derive_cloid` — `0x` + 32 hex from `sha256("{intent_id}:{role}:{attempt}")`: stable, so a retry reuses the same id and the venue deduplicates.
+- `insert_order` — writes the row (and cloid) **before** any venue call; the partial unique index `orders_one_live_entry` makes a second live entry per intent impossible.
+- `apply_fill` / `_move_position` — weighted-average entry, partial closes keep the entry, a flip through zero restarts the entry at the fill price; duplicate `venue_fill_id` is a no-op.
+
+### Executor — `app/exec/runner.py`
+- `execute_approved` — `runner.py:112` — the only path to a venue order: claim the approved ticket atomically → load the authoritative intent (operator edit > PM resize) → **re-gate now** → PM-not-reject + run-network match → build the active network's venue → round + min notional → state machine → fill/position → venue-resident stop → latency sample → audit.
+- `_recover` — a submit timeout looks the cloid up on the venue; found → adopt it, not found → `expired`. Never a second order.
+- `_place_stop` — the protective stop is its own row (`order_role='stop'`, own cloid, `parent_order_id`) submitted as a reduce-only trigger order that rests on the venue.
+- `execute_after_pass` — the auto-mode hook the pipeline calls after a pass; it re-checks the PM decision too.
+- Latency is measured **from the gate's market-data timestamp** (`gate_verdicts.data_ts`) to the venue ack, stored in `latency_samples` (`GET /api/exec/latency` → p50/p95).
+
+### Approvals (C4 changes) — `app/risk/approvals.py`
+- `claim` — one conditional `UPDATE ... WHERE status='approved' AND claimed_at IS NULL`: exactly one executor wins. The executor **never approves its own ticket**.
+- `decide(edit)` — the original ticket becomes terminal (`edited`); the new notional is persisted as `stage='intent_edited'`, re-gated, and on pass opens a **new pending ticket** for a new intent id (one more explicit confirm). Rejected edits open nothing.
+- `load_intent` — newest of `intent | intent_resized | intent_edited`, with a PM resize applied only if it is newer than the base intent.
+
+### Unlock + operator API — `app/risk/unlock.py`, `app/exec/api.py`
+- `unlock` — writes a TTL window (`network_unlocks`); gate check 2 passes only while a non-expired row exists, so `locked: true` in the yaml stays the hard floor and the flag is never flipped in code.
+- `POST /api/network`, `POST /api/mainnet/unlock`, `POST /api/mainnet/lock`, `GET /api/orders`, `GET /api/positions`, `GET /api/exec/latency` — all require `x-operator-password`; agent/chat paths cannot reach them. No password configured → 503.
+
+### Reconciliation — `app/exec/reconcile.py`
+- `reconcile` — `python -m app.exec.reconcile --network testnet` — diffs local vs venue (`local_only`, `venue_only`, `state_mismatch`, `size_mismatch`), writes a `reconciliations` row, and **never overwrites local state**. It also performs the cloid recovery lookup.
+- `cancel_open_orders` — the kill switch's venue handle: paper transitions locally; testnet/mainnet really cancels only when an operator passes `--apply` (`python -m app.risk.kill --engage --apply`). Positions are never flattened here.
+
+### Infra — `backend/Dockerfile`
+- `python:3.12-slim`, `pip install .` (schema.sql ships as package data), `uvicorn app.api:app`. `docker build backend` succeeds; no secrets in the image.
+
+### Demo cues (what to show on camera for C4)
+1. Fake-provider run → `gate: pass` → approve the ticket → `python -m app.exec.runner --intent-id <id>` → print the `order_events` chain `intent→checked→submitted→filled` plus the resting stop child order.
+2. SQL: `fills` row with the gate's mark, `positions` moved, `latency_samples` row; `GET /api/exec/latency` → p50/p95.
+3. Kill switch with `--apply` → the resting stop flips to `cancelled`; a re-run's intent is rejected at the gate.
+4. Mainnet locked: `POST /api/network {"network":"mainnet"}` without a password → 401/423; the gate rejects `network_locked` with zero mainnet keys.
+5. Double click approve / two executors: one order row, one `approval_claimed` audit entry, the loser is a `noop`.

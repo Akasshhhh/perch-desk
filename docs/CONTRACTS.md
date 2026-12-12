@@ -23,12 +23,23 @@ Allowed transitions:
 
 ```
 intent -> checked -> submitted -> acknowledged -> partially_filled -> filled
-                         |              |                |-> cancelled
-                         |              |-> rejected       |-> expired
-                         |-> rejected
+             |            |             |  |                              |
+             |            |             |  |-> cancelled                 |-> cancelled
+             |            |             |  |-> rejected                  |-> rejected
+             |            |             |  |-> expired                   |-> expired
+             |            |             |
+             |            |             |-> rejected / expired
+             |            |-> rejected / expired
+             |-> rejected
+submitted -> filled | partially_filled   # an ack may carry the fill itself
 ```
 
-`checked` is only reachable with a persisted `GateVerdict(verdict=pass)`.
+`checked` is only reachable with a persisted `GateVerdict(verdict=pass)` — and in
+execution the gate is **re-run immediately before submit**, so the pass that
+counts is the one from the submit attempt, not the one from the approval.
+Terminal states (`filled`, `cancelled`, `rejected`, `expired`) have no outgoing
+edges. Every transition is one conditional `UPDATE ... WHERE state = ANY(from)`
+plus an `order_events` insert in a single transaction.
 
 ## PostgreSQL tables
 
@@ -62,25 +73,54 @@ Backfill idempotency: `INSERT ... ON CONFLICT DO NOTHING`; watermark table `back
 
 | Table | Key | Columns |
 | --- | --- | --- |
-| `gate_verdicts` | `id uuid pk` | `intent_id, run_id, network, mode, verdict (pass/reject), checks jsonb, reasons text[], created_at` |
+| `gate_verdicts` | `id uuid pk` | `intent_id, run_id, network, mode, verdict (pass/reject), checks jsonb, reasons text[], mark_price, data_ts, created_at` |
 | `audit_log` | `id bigserial pk` | `ts, actor, actor_type (operator/agent/system/chat), action, network, run_id, order_id, payload jsonb` |
 | `kill_switch` | `network pk` | `network, engaged bool, flatten bool, engaged_at, engaged_by, reason, updated_at` |
-| `approvals` | `intent_id pk` | `intent_id, run_id, status (pending/approved/rejected/edited), edited_notional, decided_by, decided_at` |
+| `approvals` | `intent_id pk` | `intent_id, run_id, status (pending/approved/rejected/edited), edited_notional, decided_by, decided_at, claimed_at` |
+| `network_unlocks` | `id bigserial pk` | `network, unlocked_by, created_at, expires_at` |
 
 `gate_verdicts` and `audit_log` are append-only: revoke `UPDATE, DELETE` from the app role and add a trigger that raises.
+
+`gate_verdicts.mark_price` / `data_ts` are the exact market data the gate evaluated.
+The executor reads them — a paper fill and the latency sample never re-read
+"latest", so there is no look-ahead between gate and submit.
+
+`approvals.claimed_at` is the single-execution guard: the executor claims an
+already-approved ticket with one conditional UPDATE (`status='approved' AND
+claimed_at IS NULL`), so exactly one caller wins. The executor never approves a
+ticket itself.
+
+`network_unlocks` is the only path past `locked: true` in
+`config/risk.mainnet.yaml`: gate check 2 passes only while a non-expired row
+exists. Rows are written by the operator API/CLI and audited; they expire on
+their own (default 60 min).
 
 ### Execution / C4
 
 | Table | Key | Columns |
 | --- | --- | --- |
-| `orders` | `id uuid pk`, `unique(network, cloid)` | `id, run_id, intent_id, network, venue, symbol, side, order_type, tif, size, price, reduce_only, leverage, stop_price, take_profit, cloid, venue_oid, state, reject_reason, latency_ms, created_at, updated_at` |
-| `order_events` | `id bigserial pk` | `order_id, from_state, to_state, reason, payload jsonb, ts` |
+| `orders` | `id uuid pk`, `unique(network, cloid)` | `id, run_id, intent_id, network, venue, symbol, side, order_type, tif, size, price, reduce_only, leverage, stop_price, take_profit, cloid, venue_oid, state, reject_reason, latency_ms, gate_verdict_id, mark_ts, order_role (entry/stop/close), parent_order_id, filled_size, avg_fill_price, attempt, created_at, updated_at` |
+| `order_events` | `id bigserial pk` | `order_id, from_state, to_state, reason, payload jsonb, ts` — append-only trigger |
 | `fills` | `unique(network, venue_fill_id)` | `order_id, network, venue_fill_id, price, size, fee_usd, ts` |
 | `positions` | `unique(network, symbol)` | `network, symbol, size, entry_price, mark_price, liquidation_price, unrealized_pnl, funding_paid, updated_at` |
 | `reconciliations` | `id bigserial pk` | `network, started_at, finished_at, diffs jsonb, resolved_by, resolved_at` |
 | `latency_samples` | `id bigserial pk` | `order_id, network, market_data_ts, ack_ts, latency_ms` |
 
 Paper and testnet rows carry their own `network` values; queries must always filter by it.
+
+Execution invariants:
+
+* `cloid = "0x" + sha256("{intent_id}:{role}:{attempt}")[:32]`. The row (and its
+  cloid) is persisted **before** any venue call; a timeout looks the cloid up on
+  the venue and never resubmits. `attempt` increments only after a terminal
+  venue state.
+* `UNIQUE (network, intent_id) WHERE order_role='entry' AND state NOT IN
+  ('cancelled','rejected','expired')` — at most one live ENTRY order per intent,
+  enforced by the database, so a double approve or a restart race loses there.
+* Stops are their own `orders` row (`order_role='stop'`, `parent_order_id`, own
+  cloid) and rest on the venue as reduce-only trigger orders.
+* `fills` and the `positions` movement are written in the same transaction as
+  the state transition: the gate can never read an exposure a fill did not make.
 
 ## Pydantic schemas (backend/app/contracts.py)
 
@@ -125,6 +165,8 @@ class GateVerdict(BaseModel):
     checks: list[GateCheck]
     reasons: list[str] = []
     created_at: datetime
+    mark_price: Decimal | None = None   # the exact mark the checks evaluated
+    data_ts: datetime | None = None     # its market-data timestamp (latency start)
 
 class ChopScore(BaseModel):
     run_id: UUID
@@ -205,10 +247,19 @@ Auth: one operator session; all writes require it. Agent/chat tokens cannot call
 | GET | `/api/history` | runs, decisions, orders, audit, cost, latency percentiles |
 | GET | `/api/audit` | append-only audit trail (paged, read-only) |
 | POST | `/api/kill-switch` | `{engage: bool, flatten?: bool, reason}` — operator or chat/kill CLI |
-| POST | `/api/network` | operator-only switch `{network}`; mainnet requires unlock |
-| POST | `/api/mainnet/unlock` | operator-only `{confirm: "UNLOCK MAINNET"}` |
+| POST | `/api/network` | operator-only switch `{network}`; mainnet requires a live unlock + a configured key |
+| POST | `/api/mainnet/unlock` | operator-only `{confirm: "UNLOCK MAINNET"}` — writes a TTL window |
+| POST | `/api/mainnet/lock` | operator-only: expire every open unlock window now |
+| GET | `/api/orders` | orders for the active network (`?state=`, `?limit=`) |
+| GET | `/api/positions` | positions for the active network |
+| GET | `/api/exec/latency` | p50/p95 gate-mark → venue-ack latency |
 | POST | `/api/chat` | SSE chat `{message, run_id?}`; events: `token`, `tool`, `confirm_required`, `done` |
 | POST | `/api/chat/confirm` | `{confirm_id, edited_args?}` executes a pending write |
+
+The C4 operator routes (`/api/network`, `/api/mainnet/unlock`, `/api/mainnet/lock`)
+require an `x-operator-password` header matching `OPERATOR_PASSWORD`. With no
+password configured the surface returns 503; agent/chat/tool paths do not hold
+that header and cannot reach these routes.
 
 Chat writes never execute on the chat call itself: they return `confirm_required`, and only `/api/chat/confirm` executes after an explicit UI confirmation.
 
