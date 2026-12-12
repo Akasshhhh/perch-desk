@@ -42,6 +42,19 @@ filled -> expired   # operator resolution ONLY: the venue denies the ack's fill
 reason, deletes only fabricated `<cloid>:N` fill rows, and reverses the position by
 exactly what they moved (clamped at zero). No executor path moves a filled row.
 
+Reconciliation reports **two ledgers**, orders and positions. `python -m
+app.exec.reconcile --network <net>` writes one `reconciliations` row whose `diffs`
+carry the order diffs (`local_only`, `venue_only`, `state_mismatch`,
+`size_mismatch`) and the position diffs (`position_mismatch`: same symbol, local
+signed size != venue size; `local_position_only`: local symbol the venue is flat
+on; `venue_position_only`: venue symbol absent locally or local size 0). Zero-size
+rows on either side are flat and ignored. The report never overwrites local state;
+`app.exec.reconcile.resolve_positions` (CLI `--adopt-positions --reason ...`) is the
+audited adoption path: it sets each local `positions` row to the venue's signed
+size/entry (a symbol the venue is flat on is kept at 0), appends one
+`audit_log(action='positions_adopted')` entry with before/after and the reason,
+refuses an empty reason and paper, and never places, cancels or modifies an order.
+
 A fill ack is a claim. `HyperliquidVenue` (`verify_ack=True`) verifies it against
 `/info` before any fill/position is written: when `fills_by_cloid` has nothing and
 `orderStatus` does not know the cloid, the order stays non-terminal, an

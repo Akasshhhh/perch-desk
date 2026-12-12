@@ -184,7 +184,8 @@ Every important function in the project, with its purpose. **Each slice appends 
 - `POST /api/network`, `POST /api/mainnet/unlock`, `POST /api/mainnet/lock`, `GET /api/orders`, `GET /api/positions`, `GET /api/exec/latency` — all require `x-operator-password`; agent/chat paths cannot reach them. No password configured → 503.
 
 ### Reconciliation — `app/exec/reconcile.py`
-- `reconcile` — `python -m app.exec.reconcile --network testnet` — diffs local vs venue (`local_only`, `venue_only`, `state_mismatch`, `size_mismatch`), writes a `reconciliations` row, and **never overwrites local state**. It also performs the cloid recovery lookup.
+- `reconcile` — `python -m app.exec.reconcile --network testnet` — diffs local vs venue on **both ledgers**: orders (`local_only`, `venue_only`, `state_mismatch`, `size_mismatch`) and positions (`position_mismatch`, `local_position_only`, `venue_position_only`, zero-size = flat, ignored). Writes one `reconciliations` row and **never overwrites local state**. It also performs the cloid recovery lookup.
+- `resolve_positions` — `--adopt-positions --reason <why>` — the audited operator path for a position diff: every local `positions` row is set to the venue's signed size/entry (venue-flat symbols go to 0), one `audit_log(action='positions_adopted')` row with before/after, and it never places or cancels an order. Live: the testnet BTC 0.00001 dust adopted to 0, next reconcile clean.
 - `cancel_open_orders` — the kill switch's venue handle: paper transitions locally; testnet/mainnet really cancels only when an operator passes `--apply` (`python -m app.risk.kill --engage --apply`). Positions are never flattened here.
 
 ### Infra — `backend/Dockerfile`
