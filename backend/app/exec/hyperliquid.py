@@ -134,9 +134,16 @@ def place_order(exchange, *, symbol: str, is_buy: bool, size: Decimal,
                 limit_price: Decimal, tif: str | None = None,
                 trigger_price: Decimal | None = None, reduce_only: bool = False,
                 cloid: str | None = None) -> dict:
-    """One order through the SDK. Trigger orders are reduce-only market stops."""
+    """One order through the SDK. Trigger orders are reduce-only market stops.
+
+    Every numeric crosses the boundary as a `float`: the SDK's `float_to_wire` does
+    `f"{x:.8f}"` and pins the wire string from that float, so a `str` raises
+    `ValueError: Unknown format code 'f' for object of type 'str'` before a byte is
+    signed, and a `Decimal` fails the `abs(float(rounded) - x)` comparison. The live
+    protective stop never reached the venue for exactly that reason.
+    """
     if trigger_price is not None:
-        order_type = {"trigger": {"triggerPx": str(trigger_price), "isMarket": True,
+        order_type = {"trigger": {"triggerPx": float(trigger_price), "isMarket": True,
                                   "tpsl": "sl"}}
     else:
         order_type = {"limit": {"tif": tif or "Gtc"}}
