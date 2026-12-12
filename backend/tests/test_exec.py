@@ -82,6 +82,54 @@ async def seed_run(pool, *, symbol="BTC", notional="500", pm="approve",
     return run_id, intent
 
 
+# --- account identity: the MASTER owns every read, the agent only signs ------
+
+KEY = "0x" + "11" * 32          # throwaway test key; derives a deterministic signer
+SIGNER = hl.signer_address(KEY)
+MASTER = "0x" + "a1" * 20
+AGENT = "0x" + "b2" * 20
+
+
+class FakeInfo:
+    """Mocked `/info` + read methods; records every address it was asked about."""
+
+    def __init__(self, roles: dict[str, dict], *, role_error: bool = False):
+        self.roles = {k.lower(): v for k, v in roles.items()}
+        self.role_error = role_error
+        self.calls: list[tuple[str, dict]] = []
+
+    def post(self, path, body):
+        self.calls.append((path, dict(body)))
+        if body["type"] == "userRole":
+            if self.role_error:
+                raise ConnectionError("venue lookup down")
+            return self.roles.get(body["user"].lower(), {"role": None})
+        if body["type"] == "orderStatus":
+            return {"status": "order", "order": {"status": "open", "oid": "42"}}
+        raise AssertionError(f"unexpected /info request: {body['type']}")
+
+    def open_orders(self, address):
+        self.calls.append(("open_orders", {"address": address}))
+        return [{"cloid": "0x1", "oid": "1"}]
+
+    def user_state(self, address):
+        self.calls.append(("user_state", {"address": address}))
+        return {"assetPositions": [], "marginSummary": {}, "withdrawable": "500"}
+
+    def user_fills(self, address):
+        self.calls.append(("user_fills", {"address": address}))
+        return [{"oid": 42, "tid": 7}]
+
+
+def _hl_venue(info, *, account=MASTER, key=KEY, read_only=True):
+    creds = venue_mod.Credentials("testnet", account, key, "https://x")
+    return venue_mod.HyperliquidVenue(creds, read_only=read_only, info=info)
+
+
+MASTER_AND_AGENT = {MASTER: {"role": "user"},
+                    SIGNER: {"role": "agent", "data": {"user": MASTER}}}
+
+
 class FakeVenue:
     """Deterministic venue double. Records every submit so tests can count them."""
 
@@ -1205,8 +1253,11 @@ async def test_ack_timestamp_is_taken_after_the_venue_round_trip(monkeypatch):
                 "resting": True, "error": None}
 
     monkeypatch.setattr(venue_mod.hl, "place_order", slow_place)
-    creds = venue_mod.Credentials("testnet", "0xabc", "0xkey", "https://x")
-    v = venue_mod.HyperliquidVenue(creds, read_only=False, exchange=object())
+    creds = venue_mod.Credentials("testnet", MASTER, KEY, "https://x")
+    v = venue_mod.HyperliquidVenue(creds, read_only=False, exchange=object(),
+                                   info=FakeInfo({MASTER: {"role": "user"},
+                                                  SIGNER: {"role": "agent",
+                                                           "data": {"user": MASTER}}}))
     ack = await v.submit(VenueOrder(network="testnet", symbol="BTC", side="buy",
                                     size=Decimal("1"), price=Decimal("100"),
                                     order_type="limit", cloid="0x1"))
@@ -1769,3 +1820,94 @@ async def test_operator_resolution_keeps_venue_fills_and_never_flips_the_positio
     pos = await pool.fetchrow("SELECT size FROM positions WHERE network=$1 AND symbol='BTC'",
                               NET)
     assert Decimal(pos["size"]) == 0                # clamped: 0.5 reversed, never -1.5
+
+
+# --- account identity guard: an agent address in ACCOUNT_ADDRESS is a phantom ---
+# Confirmed testnet failure: the config named the API agent, so every `/info` read
+# was empty (unknownOid, 0 fills, 0 open orders) while the agent's signed orders
+# executed on the master and left a real position. The build must fail closed.
+
+
+def test_build_refuses_an_api_agent_as_the_account_address():
+    info = FakeInfo({AGENT: {"role": "agent", "data": {"user": MASTER}}})
+    with pytest.raises(VenueError, match="API agent"):
+        _hl_venue(info, account=AGENT)
+
+
+def test_build_accepts_a_master_account_and_its_agent_signer():
+    info = FakeInfo(MASTER_AND_AGENT)
+    v = _hl_venue(info)
+    assert v._identity_checked
+    # cached per instance: a second call asks the venue nothing
+    roles = sum(1 for _p, b in info.calls if b.get("type") == "userRole")
+    v._ensure_identity()
+    assert sum(1 for _p, b in info.calls if b.get("type") == "userRole") == roles
+
+
+def test_build_accepts_the_master_signing_for_itself():
+    info = FakeInfo({SIGNER: {"role": "user"}})
+    venue_mod.verify_identity(info, SIGNER, KEY)          # no raise
+    assert [b["type"] for _p, b in info.calls] == ["userRole"]
+
+
+def test_build_refuses_a_signer_agent_of_a_different_master():
+    info = FakeInfo({MASTER: {"role": "user"},
+                     SIGNER: {"role": "agent", "data": {"user": "0x" + "de" * 20}}})
+    with pytest.raises(VenueError, match="not an API agent"):
+        _hl_venue(info)
+
+
+def test_build_refuses_an_unknown_signer():
+    info = FakeInfo({MASTER: {"role": "user"}})          # signer has no userRole
+    with pytest.raises(VenueError, match="not an API agent"):
+        _hl_venue(info)
+
+
+def test_build_refuses_when_userrole_lookup_errors():
+    with pytest.raises(VenueError, match="userRole"):
+        _hl_venue(FakeInfo(MASTER_AND_AGENT, role_error=True))
+
+
+def test_build_venue_fails_closed_on_the_env_override_and_passes_the_master(
+        monkeypatch):
+    monkeypatch.delenv("HL_MAINNET_API_WALLET_KEY", raising=False)
+    monkeypatch.setenv("HL_TESTNET_API_WALLET_KEY", KEY)
+    monkeypatch.setenv("HL_TESTNET_ACCOUNT_ADDRESS", AGENT)
+    monkeypatch.setattr(hl, "make_info",
+                        lambda _url: FakeInfo({AGENT: {"role": "agent",
+                                                       "data": {"user": MASTER}}}))
+    with pytest.raises(VenueError, match="master account address"):
+        venue_mod.build_venue("testnet", read_only=True)
+
+    monkeypatch.setenv("HL_TESTNET_ACCOUNT_ADDRESS", MASTER)
+    monkeypatch.setattr(hl, "make_info", lambda _url: FakeInfo(MASTER_AND_AGENT))
+    monkeypatch.setattr(hl, "make_exchange",
+                        lambda *_a, **_k: pytest.fail("a read-only build signs nothing"))
+    v = venue_mod.build_venue("testnet", read_only=True)
+    assert v.read_only and v._identity_checked
+
+
+async def test_every_read_asks_the_master_and_never_the_signer():
+    info = FakeInfo(MASTER_AND_AGENT)
+    v = _hl_venue(info)
+    await v.open_orders()
+    await v.positions()
+    assert (await v.account())["withdrawable"] == "500"
+    assert (await v.order_status_by_cloid("0xabc"))["order"]["oid"] == "42"
+    assert await v.fills_by_cloid("0xabc") == [{"oid": 42, "tid": 7}]
+
+    reads = [(n, b) for n, b in info.calls
+             if not (n == "/info" and b.get("type") == "userRole")]
+    assert {n for n, _b in reads} == {"/info", "open_orders", "user_state", "user_fills"}
+    for name, body in reads:
+        assert body.get("address", body.get("user")) == MASTER, (name, body)
+        assert SIGNER.lower() not in json.dumps(body), (name, body)
+
+
+async def test_order_status_names_the_default_dex_explicitly():
+    """SDK 0.24.1 predates the upstream `dex` fix (#253): without it the venue
+    answers unknownOid for orders that exist."""
+    info = FakeInfo(MASTER_AND_AGENT)
+    await _hl_venue(info).order_status_by_cloid("0xabc")
+    call = [b for _p, b in info.calls if b.get("type") == "orderStatus"][-1]
+    assert call["dex"] == "" and call["user"] == MASTER
