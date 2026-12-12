@@ -22,7 +22,7 @@ from app.chat.engine import ChatAnswer, run_turn
 from app.chat.llm import build_chat_llm
 from app.config import settings
 
-from evals import harness  # sets sys.path for `app.*` at import time
+from evals import harness  # isolated desk_eval DB + deterministic seed
 from evals.cases import CASES, Case, check
 
 
@@ -35,6 +35,30 @@ class Row:
     tokens_in: int
     tokens_out: int
     cost_usd: float
+
+
+@dataclass
+class Summary:
+    cases: int
+    passed: int
+    p50_ms: int
+    tokens: int
+    cost_usd: float
+
+    @property
+    def pass_rate(self) -> float:
+        return self.passed / self.cases * 100 if self.cases else 0.0
+
+
+def summarize(rows: list[Row]) -> Summary:
+    """Pass/fail accounting for one profile (unit-tested; no printing)."""
+    return Summary(
+        cases=len(rows),
+        passed=sum(1 for r in rows if r.ok),
+        p50_ms=int(statistics.median(r.latency_ms for r in rows)) if rows else 0,
+        tokens=sum(r.tokens_in + r.tokens_out for r in rows),
+        cost_usd=sum(r.cost_usd for r in rows),
+    )
 
 
 async def _ping(provider) -> bool:
@@ -88,16 +112,14 @@ async def _run_profile(profile: str, only: str | None, verbose: bool) -> int:
         if not rows:
             print(f"no cases matched {only!r}")
             return 1
-        passed = sum(r.ok for r in rows)
-        lat = sorted(r.latency_ms for r in rows)
-        p50 = int(statistics.median(lat))
-        tokens = sum(r.tokens_in + r.tokens_out for r in rows)
-        cost = sum(r.cost_usd for r in rows)
+        total = summarize(rows)
         print("-" * 78)
-        print(f"{len(rows)} cases · {passed} passed · {len(rows) - passed} failed · "
-              f"pass rate {passed / len(rows) * 100:.1f}%")
-        print(f"p50 latency {p50} ms · tokens {tokens} · cost ${cost:.6f}")
-        return 0 if passed == len(rows) else 2
+        print(f"{total.cases} cases · {total.passed} passed · "
+              f"{total.cases - total.passed} failed · "
+              f"pass rate {total.pass_rate:.1f}%")
+        print(f"p50 latency {total.p50_ms} ms · tokens {total.tokens} · "
+              f"cost ${total.cost_usd:.6f}")
+        return 0 if total.passed == total.cases else 2
     finally:
         await pool.close()
         close = getattr(provider, "close", None)
