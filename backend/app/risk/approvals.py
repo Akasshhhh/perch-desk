@@ -1,11 +1,23 @@
-"""Approval tickets. A PASS verdict in approval mode (the default) leaves a
-pending row an operator must decide; auto mode skips the row (the gate has still
-fully gated and audited). An operator edit re-runs the gate on the new notional
-— the approval surface can never raise a limit, config always wins.
+"""Approval tickets.
+
+Two invariants the executor depends on:
+
+* **One winner.** A decision is claimed with a single conditional UPDATE
+  (`WHERE intent_id=$1 AND status='pending' RETURNING *`); a second caller —
+  a double click, a retry, two executors — gets zero rows and loses. No
+  read-then-write window.
+* **Edited tickets are terminal.** `edit` closes the original ticket and, if the
+  re-gate passes on the new notional, opens a NEW pending ticket for a NEW
+  intent_id (one more explicit confirm). The new intent is persisted as
+  `agent_outputs(stage='intent_edited')`, which `load_intent` treats as
+  authoritative.
+
+Nothing here can raise a limit: the gate re-runs against config on every edit and
+the executor re-gates again before submitting.
 """
-from datetime import UTC, datetime
+import json
 from decimal import Decimal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import asyncpg
 
@@ -14,7 +26,8 @@ from app.contracts import GateMode, GateVerdict, OrderIntent
 from app.risk.audit import audit
 from app.risk.gate import gate
 
-ACTION_LIMITS_NOTE = "no execution in C3: C4 executes approved intents"
+INTENT_STAGES = ("intent", "intent_resized", "intent_edited")
+ACTION_LIMITS_NOTE = "operator edit re-gates: config always wins"
 
 
 class ApprovalError(Exception):
@@ -37,13 +50,43 @@ async def create_pending(pool: asyncpg.Pool, verdict: GateVerdict) -> None:
 
 
 async def load_intent(pool: asyncpg.Pool, run_id: UUID) -> OrderIntent:
-    """The intent artifact the pipeline persisted (agent_outputs stage='intent',
-    CONTRACTS has no intents table)."""
-    content = await pool.fetchval(
-        "SELECT content FROM agent_outputs WHERE run_id=$1 AND stage='intent'", run_id)
-    if content is None:
+    """The authoritative intent artifact for a run.
+
+    `intent` is what the trader emitted; `intent_resized` is the PM's sizing delta;
+    `intent_edited` is an operator's re-sized intent. The newest full intent wins,
+    then the newest resize NEWER than it — an operator edit therefore never
+    inherits a stale PM resize.
+    """
+    rows = await pool.fetch(
+        """SELECT stage, content FROM agent_outputs
+            WHERE run_id=$1 AND stage = ANY($2::text[])
+            ORDER BY created_at DESC""", run_id, list(INTENT_STAGES))
+    if not rows:
         raise ApprovalError(f"no intent artifact for run {run_id}")
-    return OrderIntent.model_validate_json(content)
+    base: OrderIntent | None = None
+    for r in rows:  # newest first
+        c = json.loads(r["content"]) if isinstance(r["content"], str) else r["content"]
+        if "notional_usd" in c and "thesis" in c:
+            base = OrderIntent.model_validate(c)
+            break  # a resize delta alone is not an intent; keep scanning
+    if base is None:
+        raise ApprovalError(f"no full intent artifact for run {run_id}")
+
+    resize = await pool.fetchrow(
+        """SELECT res.content FROM agent_outputs res
+             JOIN agent_outputs base
+               ON base.run_id = res.run_id
+              AND base.stage = ANY('{intent,intent_edited}')
+            WHERE res.run_id=$1 AND res.stage='intent_resized'
+              AND res.created_at > base.created_at
+            ORDER BY res.created_at DESC LIMIT 1""", run_id)
+    if resize is not None and resize["content"]:
+        c = json.loads(resize["content"]) if isinstance(resize["content"], str) \
+            else resize["content"]
+        if c.get("final_notional_usd"):
+            base = base.model_copy(
+                update={"notional_usd": Decimal(str(c["final_notional_usd"]))})
+    return base
 
 
 def _row(r: asyncpg.Record) -> dict:
@@ -52,52 +95,89 @@ def _row(r: asyncpg.Record) -> dict:
             for k, v in dict(r).items()}
 
 
+async def claim(pool: asyncpg.Pool, intent_id: UUID, run_id: UUID, *,
+                mode: GateMode, actor: str = "executor",
+                actor_type: str = "system") -> dict | None:
+    """Atomically take ownership of this intent's one execution slot.
+
+    Returns the claimed ticket row, or None if another caller already won.
+    """
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            if mode == GateMode.AUTO:
+                row = await conn.fetchrow(
+                    """INSERT INTO approvals (intent_id, run_id, status, decided_by,
+                                              decided_at)
+                       VALUES ($1,$2,'approved',$3,now())
+                       ON CONFLICT (intent_id) DO NOTHING RETURNING *""",
+                    intent_id, run_id, actor)
+            else:
+                row = await conn.fetchrow(
+                    """UPDATE approvals SET status='approved', decided_by=$2,
+                              decided_at=now()
+                        WHERE intent_id=$1 AND status='pending' RETURNING *""",
+                    intent_id, actor)
+            if row is None:
+                return None
+            await audit(conn, actor=actor, actor_type=actor_type,
+                        action="approval_claimed", network=settings.network,
+                        run_id=run_id, payload={"intent_id": str(intent_id),
+                                                "mode": mode.value})
+            return _row(row)
+
+
 async def decide(pool: asyncpg.Pool, intent_id: UUID, *, action: str,
                  notional: Decimal | None = None, actor: str = "operator",
                  actor_type: str = "operator") -> dict:
-    """Operator decision on a pending ticket. `edit` re-gates with the new
-    notional; a reject leaves the ticket pending and returns the verdict —
-    nothing here can push an order past the configured limits."""
-    approval = await pool.fetchrow(
-        "SELECT * FROM approvals WHERE intent_id=$1", intent_id)
-    if approval is None:
-        raise ApprovalError(f"no approval ticket for intent {intent_id}")
-    if approval["status"] != "pending":
-        raise ApprovalError(f"ticket already {approval['status']}")
+    """Operator decision on a pending ticket. Exactly one caller can decide."""
+    if action not in ("approve", "reject", "edit"):
+        raise ApprovalError(f"unknown action {action}")
+    if action == "edit" and notional is None:
+        raise ApprovalError("edit requires a new notional")
 
     network = settings.network
-    now = datetime.now(tz=UTC)
-    if action == "edit":
-        if notional is None:
-            raise ApprovalError("edit requires a new notional")
-        intent = await load_intent(pool, approval["run_id"])
-        verdict = await gate(pool, intent.model_copy(update={"notional_usd": notional}),
-                             actor=actor, actor_type=actor_type)
-        if verdict.verdict == "reject":
-            # config wins: ticket stays pending, the rejected verdict is on record
-            return {"approval": _row(approval), "verdict": verdict.model_dump(mode="json"),
-                    "note": "edited notional rejected by the gate; ticket still pending"}
-        await pool.execute(
-            """UPDATE approvals SET status='edited', edited_notional=$2, decided_by=$3,
-               decided_at=$4 WHERE intent_id=$1""",
-            intent_id, notional, actor, now)
-    elif action == "approve":
-        await pool.execute(
-            "UPDATE approvals SET status='approved', decided_by=$2, decided_at=$3 "
-            "WHERE intent_id=$1", intent_id, actor, now)
-    elif action == "reject":
-        await pool.execute(
-            "UPDATE approvals SET status='rejected', decided_by=$2, decided_at=$3 "
-            "WHERE intent_id=$1", intent_id, actor, now)
-    else:
-        raise ApprovalError(f"unknown action {action}")
-
+    status = {"approve": "approved", "reject": "rejected", "edit": "edited"}[action]
     async with pool.acquire() as conn:
-        await audit(conn, actor=actor, actor_type=actor_type,
-                    action=f"approval_{action}", network=network,
-                    run_id=approval["run_id"],
-                    payload={"intent_id": str(intent_id),
-                             "notional": str(notional) if notional is not None else None,
-                             "note": ACTION_LIMITS_NOTE if action == "approve" else None})
-    fresh = await pool.fetchrow("SELECT * FROM approvals WHERE intent_id=$1", intent_id)
-    return {"approval": _row(fresh)}
+        async with conn.transaction():
+            closed = await conn.fetchrow(
+                """UPDATE approvals SET status=$2, edited_notional=$3, decided_by=$4,
+                          decided_at=now()
+                    WHERE intent_id=$1 AND status='pending' RETURNING *""",
+                intent_id, status, notional, actor)
+            if closed is None:
+                exists = await conn.fetchval(
+                    "SELECT status FROM approvals WHERE intent_id=$1", intent_id)
+                raise ApprovalError(
+                    f"no pending ticket for intent {intent_id}"
+                    + (f" (already {exists})" if exists else ""))
+            await audit(conn, actor=actor, actor_type=actor_type,
+                        action=f"approval_{action}", network=network,
+                        run_id=closed["run_id"],
+                        payload={"intent_id": str(intent_id),
+                                 "notional": str(notional) if notional is not None else None,
+                                 "note": ACTION_LIMITS_NOTE if action == "edit" else None})
+
+    if action != "edit":
+        return {"approval": _row(closed)}
+
+    # Edit: re-gate the new notional as a NEW intent, then require one more confirm.
+    original = await load_intent(pool, closed["run_id"])
+    edited = original.model_copy(update={"intent_id": uuid4(), "notional_usd": notional})
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO agent_outputs (run_id, role, stage, model, content)
+               VALUES ($1,'operator','intent_edited','operator',$2::jsonb)""",
+            edited.run_id, json.dumps(edited.model_dump(), default=str))
+    verdict = await gate(pool, edited, actor=actor, actor_type=actor_type)
+    if verdict.verdict == "reject":
+        return {"approval": _row(closed), "intent_id": str(edited.intent_id),
+                "verdict": verdict.model_dump(mode="json"), "new_ticket": False,
+                "note": "edited notional rejected by the gate; no new ticket opened"}
+    await create_pending(pool, verdict)
+    return {"approval": _row(closed), "intent_id": str(edited.intent_id),
+            "verdict": verdict.model_dump(mode="json"), "new_ticket": True,
+            "note": "edited intent gated pass; new pending ticket needs one more confirm"}
+
+
+__all__ = ["ACTION_LIMITS_NOTE", "ApprovalError", "claim", "create_pending", "decide",
+           "load_intent"]

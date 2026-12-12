@@ -245,10 +245,12 @@ async def test_decide_cannot_raise_limits_config_wins(pool):
                                  notional=Decimal("999999"))
     assert res["verdict"]["verdict"] == "reject"
     assert any("max_order_notional_usd" in r for r in res["verdict"]["reasons"])
-    # ticket was NOT approved by the attempt
-    status = await pool.fetchval("SELECT status FROM approvals WHERE intent_id=$1",
-                                 intent.intent_id)
-    assert status == "pending"
+    # the original ticket is terminal (edited) and no new ticket was opened: a
+    # rejected edit can never become an executable order
+    assert res["new_ticket"] is False
+    assert (await pool.fetchval("SELECT status FROM approvals WHERE intent_id=$1",
+                               intent.intent_id)) == "edited"
+    assert await pool.fetchval("SELECT count(*) FROM approvals") == 1
 
 
 async def test_decide_accepts_approve_and_reject_once(pool):

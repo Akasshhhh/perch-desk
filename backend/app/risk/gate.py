@@ -34,6 +34,7 @@ class GateContext:
     pos_mark: Decimal | None
     total_exposure: Decimal      # sum |size| * mark over the network's positions
     total_unrealized: Decimal    # sum unrealized_pnl over the network's positions
+    network_unlocked: bool = False   # a non-expired operator unlock row exists
 
 
 async def gather(pool: asyncpg.Pool, symbol: str, network: str,
@@ -42,6 +43,9 @@ async def gather(pool: asyncpg.Pool, symbol: str, network: str,
     async with pool.acquire() as conn:
         kill = await conn.fetchval(
             "SELECT engaged FROM kill_switch WHERE network=$1", network)
+        unlocked = await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM network_unlocks "
+            "WHERE network=$1 AND expires_at > now())", network)
         mark_row = await conn.fetchrow(
             """SELECT mark_price, ts FROM mark_prices
                WHERE venue=$1 AND symbol=$2 AND ts<=$3
@@ -65,7 +69,8 @@ async def gather(pool: asyncpg.Pool, symbol: str, network: str,
         mark=mark, data_ts=ts,
         pos_size=pos["size"] if pos else Decimal(0),
         pos_mark=pos["mark_price"] if pos else None,
-        total_exposure=agg["exposure"], total_unrealized=agg["pnl"])
+        total_exposure=agg["exposure"], total_unrealized=agg["pnl"],
+        network_unlocked=bool(unlocked))
 
 
 def _check(name: str, ok: bool, observed: str, limit: str,
@@ -86,11 +91,13 @@ def evaluate(intent: OrderIntent, lim: RiskLimits, ctx: GateContext,
                     None if not ctx.kill_engaged else
                     f"kill_switch: engaged for network {settings.network}; new orders blocked"))
 
-    # 2. network unlocked and trading enabled (mainnet locked by default)
-    c.append(_check("network_locked", not lim.locked,
-                    "locked" if lim.locked else "unlocked", "unlocked",
-                    None if not lim.locked else
-                    "network_locked: mainnet is locked; operator unlock required"))
+    # 2. network unlocked and trading enabled (mainnet locked by default; the
+    # static yaml flag is the floor, a live operator unlock row is the only way past)
+    unlocked = (not lim.locked) or ctx.network_unlocked
+    c.append(_check("network_locked", unlocked,
+                    "unlocked" if unlocked else "locked", "unlocked",
+                    None if unlocked else
+                    f"network_locked: {settings.network} is locked; operator unlock required"))
 
     # 3. symbol allowlist
     ok = intent.symbol in lim.symbol_allowlist
@@ -203,7 +210,8 @@ def evaluate(intent: OrderIntent, lim: RiskLimits, ctx: GateContext,
         verdict_id=uuid4(), intent_id=intent.intent_id, run_id=intent.run_id,
         network=Network(settings.network), mode=lim.mode,
         verdict="reject" if reasons else "pass",
-        checks=c, reasons=reasons, created_at=now)
+        checks=c, reasons=reasons, created_at=now,
+        mark_price=ctx.mark, data_ts=ctx.data_ts)
 
 
 async def persist_verdict(pool: asyncpg.Pool, v: GateVerdict, *, actor: str,
@@ -213,11 +221,12 @@ async def persist_verdict(pool: asyncpg.Pool, v: GateVerdict, *, actor: str,
         async with conn.transaction():
             await conn.execute(
                 """INSERT INTO gate_verdicts
-                   (id, intent_id, run_id, network, mode, verdict, checks, reasons)
-                   VALUES ($1,$2,$3,$4,$5,$6,$7,$8)""",
+                   (id, intent_id, run_id, network, mode, verdict, checks, reasons,
+                    mark_price, data_ts)
+                   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)""",
                 v.verdict_id, v.intent_id, v.run_id, v.network.value, v.mode.value,
                 v.verdict, json.dumps([ch.model_dump() for ch in v.checks], default=str),
-                v.reasons)
+                v.reasons, v.mark_price, v.data_ts)
             await audit(conn, actor=actor, actor_type=actor_type, action="gate",
                         network=v.network.value, run_id=v.run_id,
                         payload={"verdict": v.verdict, "mode": v.mode.value,

@@ -91,6 +91,12 @@ async def run_one(pool: asyncpg.Pool, symbol: str, as_of: datetime,
             gate_verdict = verdict.verdict
             if verdict.verdict == "pass" and pm.action != "reject":
                 await approvals.create_pending(pool, verdict)
+                # Auto is explicit opt-in per network: with no ticket to wait on,
+                # the executor runs now — and re-checks the PM and the gate itself.
+                if verdict.mode == "auto":
+                    from app.exec.runner import execute_after_pass
+
+                    await execute_after_pass(pool, intent)
             status = "completed"
         else:
             status = "no_trade"

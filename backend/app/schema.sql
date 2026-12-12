@@ -226,14 +226,8 @@ CREATE TABLE IF NOT EXISTS approvals (
         CHECK (status IN ('pending','approved','rejected','edited')),
     edited_notional numeric,
     decided_by      text,
-    decided_at      timestamptz,
-    claimed_at      timestamptz
+    decided_at      timestamptz
 );
-
--- C4: the executor must not run the same approval twice. `claimed_at` is the
--- atomic claim marker (one conditional UPDATE decides the winner); the partial
--- unique index on orders is the second line of defence.
-ALTER TABLE approvals ADD COLUMN IF NOT EXISTS claimed_at timestamptz;
 
 -- gate_verdicts and audit_log are append-only: correct by appending, never by
 -- editing history. The trigger raises on UPDATE/DELETE for every role, including
