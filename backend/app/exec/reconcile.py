@@ -87,12 +87,18 @@ async def _fill_diffs(pool: asyncpg.Pool, network: str,
 
     The third ledger: orders and positions can agree while a locally fabricated ack
     aggregate still claims size the venue never traded (live: a 0.00001 BTC fill the
-    venue had no record of). Bounded to fills seen in the venue's recent window —
-    `user_fills` is a window, so an order older than it is not evidence of a mismatch.
+    venue had no record of), or while a row expired locally after a read the venue
+    never agreed with (live: an agent address in ACCOUNT_ADDRESS). Both directions
+    are reported. Bounded to fills seen in the venue's recent window — `user_fills`
+    is a window, so an order older than it is not evidence of a mismatch.
+
+    Orders that filled locally AND orders that reached the venue are compared: a row
+    with `filled_size` 0 is a real divergence when the venue traded it, and only the
+    oid side of the mapping can show which local order that was.
     """
     local = await pool.fetch(
         """SELECT cloid, venue_oid, symbol, filled_size FROM orders
-            WHERE network=$1 AND filled_size > 0
+            WHERE network=$1 AND (filled_size > 0 OR venue_oid IS NOT NULL)
               AND updated_at > now() - interval '24 hours'""", network)
     out: list[dict] = []
     matched: set[str] = set()
