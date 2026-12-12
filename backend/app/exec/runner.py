@@ -35,6 +35,7 @@ from uuid import UUID
 
 import asyncpg
 
+from app import logs
 from app.config import settings
 from app.contracts import GateMode, OrderIntent
 from app.exec import orders as om
@@ -129,6 +130,9 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
                            actor: str = "executor") -> ExecResult:
     network = settings.network
     run_id = await find_run_for_intent(pool, intent_id)
+    # Every line this execution logs carries the run/network (and, once the row
+    # exists, the order id).
+    logs.bind(network=network, run_id=run_id)
     mode = load_limits(network).mode
 
     # Approval mode: an operator must have approved the ticket. The executor never
@@ -263,6 +267,7 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
                 order_role="entry", attempt=attempt)
         except om.DuplicateOrder as e:
             return ExecResult(status="noop", reason=str(e))
+    logs.bind(order_id=order_id)
     await om.transition(pool, order_id, "checked", reason="regate_pass",
                         payload={"verdict_id": str(verdict.verdict_id),
                                  "checks": len(verdict.checks)})
@@ -544,6 +549,7 @@ async def ingest_order(pool: asyncpg.Pool, order_id: UUID, *, venue: Venue,
     row = await pool.fetchrow("SELECT network, run_id FROM orders WHERE id=$1", order_id)
     if row is None:
         raise KeyError(f"no order {order_id}")
+    logs.bind(network=row["network"], run_id=row["run_id"], order_id=order_id)
     result = await _absorb(pool, order_id, venue=venue, network=row["network"],
                            run_id=row["run_id"], actor=actor, reason="fill_ingested")
     async with pool.acquire() as conn:
@@ -665,6 +671,8 @@ async def _settle(pool: asyncpg.Pool, venue: Venue, intent: OrderIntent, order_i
                                  "state": to_state, "latency_ms": latency_ms,
                                  "filled": str(ack.filled_size), "mark": str(ref)}})
 
+    log.info("order %s %s %s -> %s", order_id, intent.symbol, intent.side.value,
+             row["to_state"])
     if latency_ms is not None and mark_ts is not None:
         async with pool.acquire() as conn:
             await conn.execute(
@@ -948,6 +956,7 @@ async def _main_async() -> None:
                         help="verify/create the reduce-only stop for a FILLED entry")
     ap.add_argument("--actor", default="operator")
     args = ap.parse_args()
+    logs.setup()
     pools = await init_db()
     try:
         if args.ensure_stop:

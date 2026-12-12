@@ -2546,3 +2546,50 @@ async def test_the_audit_entry_commits_inside_the_transition_transaction(pool, m
     assert await pool.fetchval(
         """SELECT count(*) FROM order_events
             WHERE order_id=$1 AND to_state='submitted'""", order_id) == 0
+
+
+# --- G1: structured logs ------------------------------------------------------
+
+
+def test_the_json_formatter_keeps_the_message_and_adds_the_context():
+    import logging
+
+    from app import logs
+
+    with logs.bind_ctx(run_id="r-1", order_id="o-1", network="paper"):
+        record = logging.LogRecord("exec", logging.INFO, __file__, 1,
+                                   "order %s acked", ("o-1",), None)
+        out = json.loads(logs.JsonFormatter().format(record))
+    assert out["message"] == "order o-1 acked" and out["level"] == "INFO"
+    assert out["logger"] == "exec" and out["ts"]
+    assert (out["run_id"], out["order_id"], out["network"]) == ("r-1", "o-1", "paper")
+
+
+async def test_a_log_line_from_the_order_path_carries_run_and_order_ids(pool):
+    """Context is bound at the executor's entry points, not passed by hand: any
+    line logged inside an order path carries its ids."""
+    import logging
+
+    from app import logs
+
+    lines: list[dict] = []
+
+    class Cap(logging.Handler):
+        def emit(self, record):
+            lines.append(json.loads(logs.JsonFormatter().format(record)))
+
+    handler = Cap()
+    logger = logging.getLogger("exec")
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        _run_id, intent = await seed_run(pool)
+        res = await execute_approved(pool, intent.intent_id, venue=FakeVenue())
+    finally:
+        logger.removeHandler(handler)
+
+    acked = [ln for ln in lines if ln["message"].startswith("order ")]
+    assert acked, lines
+    assert acked[-1]["order_id"] == str(res.order_id)
+    assert acked[-1]["run_id"] == str(intent.run_id)
+    assert acked[-1]["network"] == NET

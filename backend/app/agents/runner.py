@@ -12,7 +12,7 @@ from uuid import UUID
 
 import asyncpg
 
-from app import tools
+from app import logs, tools
 from app.agents import chopscore, persist
 from app.agents.graph import BudgetExceeded, StageError, build_graph, initial_state
 from app.agents.providers import Budget, ProviderSet, build_providers, load_models_config
@@ -70,6 +70,7 @@ async def run_one(pool: asyncpg.Pool, symbol: str, as_of: datetime,
             model_profile=profile)
     else:
         await pool.execute("UPDATE runs SET status='running' WHERE id=$1", run_id)
+    logs.bind(network=settings.network, run_id=run_id)
     status: str = "failed"
     error: str | None = None
     intent_id: UUID | None = None

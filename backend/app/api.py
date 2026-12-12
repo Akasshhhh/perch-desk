@@ -17,7 +17,7 @@ from uuid import UUID
 from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from app import api_c5, datahealth, tools
+from app import api_c5, datahealth, logs, tools
 from app.config import settings
 from app.db import init_db
 from app.exec import api as exec_api
@@ -39,6 +39,7 @@ class ApprovalDecideBody(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    logs.setup()   # one JSON line per record, with the run/order/network context
     app.state.pool = await init_db()
     await _kill_cancel_pass(app.state.pool)
     yield
