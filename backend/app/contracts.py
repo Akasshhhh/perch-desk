@@ -47,6 +47,18 @@ class GateMode(StrEnum):
     AUTO = "auto"
 
 
+class OrderState(StrEnum):
+    INTENT = "intent"
+    CHECKED = "checked"
+    SUBMITTED = "submitted"
+    ACKNOWLEDGED = "acknowledged"
+    PARTIALLY_FILLED = "partially_filled"
+    FILLED = "filled"
+    CANCELLED = "cancelled"
+    REJECTED = "rejected"
+    EXPIRED = "expired"
+
+
 class OrderIntent(BaseModel):
     intent_id: UUID
     run_id: UUID
@@ -101,6 +113,26 @@ class GateVerdict(BaseModel):
     checks: list[GateCheck]
     reasons: list[str] = []
     created_at: datetime
+    # The exact market data the gate evaluated. The executor (paper fills) and the
+    # latency sample read these — never a fresh "latest" lookup at submit time.
+    mark_price: Decimal | None = None
+    data_ts: datetime | None = None
+
+
+class OrderView(BaseModel):
+    """The order row the API returns. Decimal stays a string in JSON."""
+
+    id: UUID
+    network: Network
+    symbol: str
+    side: Side
+    state: OrderState
+    size: Decimal
+    price: Decimal | None
+    stop_price: Decimal | None
+    cloid: str
+    venue_oid: str | None
+    latency_ms: int | None
 
 
 # --- structured outputs per pipeline role ---

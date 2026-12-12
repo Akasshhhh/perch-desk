@@ -21,6 +21,19 @@ class Settings(BaseSettings):
     hl_rest_url: str = "https://api.hyperliquid.xyz"
     hl_ws_url: str = "wss://api.hyperliquid.xyz/ws"
 
+    # C4: per-network venue endpoints. Keys are read ONLY for the active network
+    # (app/exec/venue.py::load_credentials) and never logged.
+    hl_testnet_rest_url: str = "https://api.hyperliquid-testnet.xyz"
+    hl_mainnet_rest_url: str = "https://api.hyperliquid.xyz"
+
+    # C4: paper fill model — deterministic fee + slippage in bps, no live mark read.
+    paper_fee_bps: str = "7"
+    paper_slippage_bps: str = "5"
+
+    # C4: operator-only surfaces. No password configured = no unlock possible.
+    operator_password: str = ""
+    mainnet_unlock_ttl_min: int = 60
+
     # Free RSS source, no API key. CoinDesk RSS is bot-challenge-blocked for scripts.
     news_rss_url: str = "https://cointelegraph.com/rss"
 

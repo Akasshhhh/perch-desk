@@ -1,0 +1,163 @@
+"""Hyperliquid SDK adapter: rounding, nonce, trigger stops, cloid lookup.
+
+Everything here is a thin, testable wrapper over `hyperliquid-python-sdk`. Pure
+math (rounding / min notional) is separated from SDK calls so tests prove the
+venue rules offline. No function in this module logs or returns a private key.
+
+Venue rules enforced here (hyperliquid-execution skill):
+  * perp prices: max 5 significant figures, max (6 - szDecimals) decimals;
+  * size floors to szDecimals (never rounds up risk);
+  * min notional is checked AFTER the size floor, on the rounded numbers;
+  * leverage is account-wide per asset -> submissions are serialised per symbol;
+  * a timeout never resubmits: the caller looks the cloid up on the venue.
+"""
+import asyncio
+from decimal import ROUND_DOWN, Decimal
+
+MIN_NOTIONAL_USD = Decimal("10")
+MAX_PX_SIG_FIGS = 5
+PX_DECIMALS_BASE = 6  # perps: 6 - szDecimals decimals on price
+
+
+class RoundError(ValueError):
+    """A size/price cannot be expressed within venue rules (e.g. below min notional)."""
+
+
+def round_price(px: Decimal, sz_decimals: int) -> Decimal:
+    """5 significant figures, then (6 - szDecimals) decimals — the venue rule."""
+    sig = Decimal(f"{px:.{MAX_PX_SIG_FIGS}g}")
+    return round(sig, PX_DECIMALS_BASE - sz_decimals)
+
+
+def round_size(sz: Decimal, sz_decimals: int) -> Decimal:
+    """Floor to szDecimals: rounding up would add risk the intent never authorised."""
+    return Decimal(sz).quantize(Decimal(1).scaleb(-sz_decimals), rounding=ROUND_DOWN)
+
+
+def check_min_notional(size: Decimal, price: Decimal) -> None:
+    """Called AFTER rounding: a size that floored below $10 must not be submitted."""
+    notional = Decimal(size) * Decimal(price)
+    if notional < MIN_NOTIONAL_USD:
+        raise RoundError(
+            f"rounded size {size} x price {price} = {notional} is below venue minimum "
+            f"{MIN_NOTIONAL_USD}")
+
+
+# --- leverage is account-wide per asset: serialise submissions per symbol ---
+
+_symbol_locks: dict[str, asyncio.Lock] = {}
+
+
+def symbol_lock(symbol: str) -> asyncio.Lock:
+    lock = _symbol_locks.get(symbol)
+    if lock is None:
+        lock = _symbol_locks[symbol] = asyncio.Lock()
+    return lock
+
+
+# --- SDK wrappers (sync SDK -> to_thread) ---
+
+
+def make_info(base_url: str):
+    """Read-only `/info` client. No key needed, no WebSocket."""
+    from hyperliquid.info import Info
+
+    return Info(base_url=base_url, skip_ws=True)
+
+
+def make_exchange(api_wallet_key: str, account_address: str, base_url: str):
+    """Agent/API wallet signing for `account_address`. Never the main wallet key."""
+    from eth_account import Account
+    from hyperliquid.exchange import Exchange
+
+    return Exchange(Account.from_key(api_wallet_key), base_url=base_url,
+                    account_address=account_address)
+
+
+def sz_decimals_by_symbol(info) -> dict[str, int]:
+    meta = info.meta()
+    return {u["name"]: int(u["szDecimals"]) for u in meta["universe"]}
+
+
+def parse_order_response(res: object) -> dict:
+    """Normalise an `/exchange` order reply to a flat dict the venue layer maps.
+
+    {"accepted": bool, "oid": str|None, "filled": str, "avg_price": str|None,
+     "resting": bool, "error": str|None}
+    """
+    out = {"accepted": False, "oid": None, "filled": "0", "avg_price": None,
+           "resting": False, "error": None}
+    if not isinstance(res, dict) or res.get("status") != "ok":
+        out["error"] = str(res.get("response") if isinstance(res, dict) else res)
+        return out
+    data = (res.get("response") or {}).get("data") or {}
+    statuses = data.get("statuses") or []
+    if not statuses:
+        out["error"] = "no order status in venue reply"
+        return out
+    st = statuses[0]
+    if isinstance(st, str):  # "waitingForFill" style
+        out["accepted"], out["resting"] = True, True
+        return out
+    if "error" in st:
+        out["error"] = st["error"]
+        return out
+    if "resting" in st:
+        out.update(accepted=True, resting=True, oid=str(st["resting"].get("oid")))
+        return out
+    if "filled" in st:
+        f = st["filled"]
+        out.update(accepted=True, filled=str(f.get("totalSz", "0")),
+                   avg_price=str(f.get("avgPx")) if f.get("avgPx") else None,
+                   oid=str(f.get("oid")) if f.get("oid") else None)
+        return out
+    out["error"] = f"unrecognised order status: {st}"
+    return out
+
+
+def place_order(exchange, *, symbol: str, is_buy: bool, size: Decimal,
+                limit_price: Decimal, tif: str | None = None,
+                trigger_price: Decimal | None = None, reduce_only: bool = False,
+                cloid: str | None = None) -> dict:
+    """One order through the SDK. Trigger orders are reduce-only market stops."""
+    if trigger_price is not None:
+        order_type = {"trigger": {"triggerPx": str(trigger_price), "isMarket": True,
+                                  "tpsl": "sl"}}
+    else:
+        order_type = {"limit": {"tif": tif or "Gtc"}}
+    res = exchange.order(name=symbol, is_buy=is_buy, sz=float(size),
+                         limit_px=float(limit_price), order_type=order_type,
+                         reduce_only=reduce_only, cloid=cloid)
+    return parse_order_response(res)
+
+
+def cancel_by_cloid(exchange, symbol: str, cloid: str) -> dict:
+    return exchange.cancel_by_cloid(symbol, cloid)
+
+
+def open_orders(info, address: str) -> list[dict]:
+    return info.open_orders(address)
+
+
+def user_state(info, address: str) -> dict:
+    return info.user_state(address)
+
+
+def user_fills(info, address: str) -> list[dict]:
+    return info.user_fills(address)
+
+
+def order_status_by_cloid(info, address: str, cloid: str) -> dict | None:
+    """A timeout retry asks the venue what happened to THIS cloid — never resubmits."""
+    res = info.post("/info", {"type": "orderStatus", "user": address, "oid": cloid})
+    if not isinstance(res, dict) or res.get("status") == "unknownOid":
+        return None
+    return res
+
+
+__all__ = [
+    "MIN_NOTIONAL_USD", "RoundError", "cancel_by_cloid", "check_min_notional",
+    "make_exchange", "make_info", "open_orders", "order_status_by_cloid",
+    "parse_order_response", "place_order", "round_price", "round_size",
+    "symbol_lock", "sz_decimals_by_symbol", "user_fills", "user_state",
+]
