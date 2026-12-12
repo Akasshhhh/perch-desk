@@ -275,8 +275,16 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
 
     try:
         ack = await venue.submit(vorder)
-    except (TimeoutError, OSError, VenueError) as e:
-        return await _recover(pool, venue, order_id, cloid, network, run_id, intent_id, e)
+    except Exception as e:  # noqa: BLE001 — see _recover: never lose the row
+        # EVERY submit failure is conservative: a transport error, a venue reject and
+        # an unexpected local exception alike. Nothing here decides the order's fate
+        # locally — the venue is asked by cloid, and a failure to ask keeps the row
+        # non-terminal so its cloid is reused, never re-issued. Only a clean "no such
+        # cloid, no fills" answer may expire it, and only for an error that proves the
+        # call itself was a transport attempt; an unexpected exception defers instead.
+        return await _recover(
+            pool, venue, order_id, cloid, network, run_id, intent_id, e,
+            expire_when_absent=isinstance(e, (TimeoutError, OSError, VenueError)))
 
     result = await _settle(pool, venue, intent, order_id, cloid, ack, size, tif,
                            network, run_id, intent_id, mark_ts, ref, px)
@@ -458,21 +466,33 @@ async def _absorb(pool: asyncpg.Pool, order_id: UUID, *, venue: Venue, network: 
 
 async def _recover(pool: asyncpg.Pool, venue: Venue, order_id: UUID, cloid: str,
                    network: str, run_id: UUID, intent_id: UUID,
-                   err: Exception) -> ExecResult:
-    """A submit timeout is not a failure to retry: ask the venue about the cloid.
+                   err: Exception, *, expire_when_absent: bool = True) -> ExecResult:
+    """A submit failure is not a failure to retry: ask the venue about the cloid.
 
     The cloid's status AND its fills decide the outcome. Expiring is only allowed
     when the venue ANSWERS that no such order and no fills exist, because expiring a
     filled order would leave the gate reading flat while the venue holds a position.
+    An unexpected exception (a bug in our own code, whose send state we cannot reason
+    about) never expires: it defers.
 
     When the lookup itself fails, nothing is decided: the row keeps its non-terminal
     state (so its cloid is reused, never re-issued) and the caller gets `deferred`.
     """
     result = await _absorb(pool, order_id, venue=venue, network=network, run_id=run_id,
                            actor="executor", reason="recovered_by_cloid",
-                           expire_when_absent=True)
+                           expire_when_absent=expire_when_absent)
     expired = result.state == "expired"
-    deferred = result.status == "deferred"
+    # `noop` = the venue answered nothing and nothing may be decided locally.
+    deferred = result.status in ("deferred", "noop")
+    if result.status == "noop":
+        # No state moved, so `_absorb` wrote no event: leave the trail anyway.
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO order_events (order_id, from_state, to_state, reason,
+                                             payload)
+                   VALUES ($1,$2,$2,'recover_deferred',$3)""",
+                order_id, result.state,
+                json.dumps({"error": type(err).__name__, "venue_status": result.reason}))
     async with pool.acquire() as conn:
         await audit(conn, actor="executor", actor_type="system",
                     action=("exec_expired" if expired
@@ -487,12 +507,12 @@ async def _recover(pool: asyncpg.Pool, venue: Venue, order_id: UUID, cloid: str,
                                  f"order and no fills for cloid {cloid}")
     if deferred:
         return ExecResult(status="deferred", order_id=order_id, state=result.state,
-                          reason=f"submit_timeout: {type(err).__name__}; the venue could "
-                                 f"not be asked ({result.reason}); row left {result.state} "
-                                 f"and cloid {cloid} is reused, not re-issued")
+                          reason=f"submit_failed: {type(err).__name__}; nothing decided "
+                                 f"({result.reason}); row left {result.state} and cloid "
+                                 f"{cloid} is reused, not re-issued")
     return ExecResult(status="executed", order_id=order_id, state=result.state,
                       reason="recovered from the venue's state + fills after a submit "
-                             "timeout (nothing was resubmitted)",
+                             "failure (nothing was resubmitted)",
                       filled_size=result.filled_size, avg_price=result.avg_price)
 
 
@@ -660,9 +680,18 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
             network=network, symbol=parent["symbol"], side=stop_side, size=filled,
             price=stop_px_rounded, order_type="market", tif="Gtc",
             reduce_only=True, cloid=cloid, trigger_price=stop_px))
-    except (TimeoutError, OSError, VenueError) as e:
-        await om.transition(pool, stop_id, "expired", reason="stop_submit_timeout",
-                            payload={"error": type(e).__name__})
+    except Exception as e:  # noqa: BLE001 — a failed stop submit must be recorded
+        if isinstance(e, (TimeoutError, OSError, VenueError)):
+            await om.transition(pool, stop_id, "expired", reason="stop_submit_timeout",
+                                payload={"error": type(e).__name__})
+        else:
+            # Unexpected failure: the send state is unknown, so the row keeps its
+            # cloid (looked up by the recovery scan) instead of being terminalised.
+            await pool.execute(
+                """INSERT INTO order_events (order_id, from_state, to_state, reason,
+                                             payload)
+                   VALUES ($1,'submitted','submitted','stop_submit_deferred',$2)""",
+                stop_id, json.dumps({"error": type(e).__name__}))
         async with pool.acquire() as conn:
             await audit(conn, actor=actor, actor_type="system",
                         action="stop_place_failed", network=network, run_id=run_id,

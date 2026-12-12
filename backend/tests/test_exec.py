@@ -92,9 +92,12 @@ class FakeVenue:
                  open_orders: list | None = None, fill_size: Decimal | None = None,
                  venue_status: str | None = None, venue_fills: list | None = None,
                  cancel_ok: bool = True, no_price: bool = False,
-                 lookup_fails: bool = False):
+                 lookup_fails: bool = False, submit_error: BaseException | None = None):
         self.sz = sz_decimals
         self.ack = ack
+        # An exception no code path anticipated (the live AttributeError on a str
+        # cloid). It must still be recovered, not escape and strand the row.
+        self.submit_error = submit_error
         # A submit timeout hits the FIRST order only: the stop that follows a
         # recovered fill is a separate submission and must still land.
         self.timeouts_left = 1 if timeout else 0
@@ -113,6 +116,8 @@ class FakeVenue:
         return self.sz
 
     async def submit(self, order: VenueOrder) -> VenueAck:
+        if self.submit_error is not None:
+            raise self.submit_error
         if self.timeouts_left > 0:
             self.timeouts_left -= 1
             raise TimeoutError("simulated submit timeout")
@@ -1395,7 +1400,7 @@ async def test_lookup_failure_never_expires_and_keeps_the_cloid(pool):
     res = await execute_approved(pool, intent.intent_id, venue=fake)
 
     assert res.status == "deferred"
-    assert res.state == "submitted" and "could not be asked" in res.reason
+    assert res.state == "submitted" and "venue lookup failed" in res.reason
     order = await pool.fetchrow("SELECT state, cloid, attempt FROM orders")
     assert order["state"] == "submitted"                          # not expired
     # the attempt is not consumed: a retry would reuse this cloid, not issue a new one
@@ -1510,3 +1515,32 @@ def test_sdk_cloid_is_typed_and_the_coin_reaches_cancel():
     # internal string form has no such method — which is why the wrap must exist.
     with pytest.raises(AttributeError):
         {"cloid": cloid}["cloid"].to_raw()
+
+
+async def test_unexpected_submit_exception_defers_and_never_terminalises(pool):
+    """The live AttributeError escaped `except (TimeoutError, OSError, VenueError)`
+    and stranded the row `submitted` with no audit entry. Every submit failure now
+    takes the conservative path: nothing terminal, nothing claimed, a record left.
+    """
+    _run_id, intent = await seed_run(pool, with_ticket=False, notional="200")
+    await pool.execute(
+        "INSERT INTO approvals (intent_id, run_id, status) VALUES ($1,$2,'approved')",
+        intent.intent_id, intent.run_id)
+    fake = FakeVenue(submit_error=AttributeError("'str' object has no attribute 'to_raw'"))
+    res = await execute_approved(pool, intent.intent_id, venue=fake)
+
+    assert res.status == "deferred" and res.state == "submitted", res
+    assert "AttributeError" in res.reason
+    order = await pool.fetchrow("SELECT state, cloid, attempt FROM orders")
+    assert order["state"] == "submitted"                # never terminalised by a local bug
+    # the attempt is not consumed: a retry reuses this cloid, it never re-issues one
+    assert await om.next_attempt(pool, intent.intent_id, "entry", NET) == order["attempt"]
+    assert await pool.fetchval("SELECT count(*) FROM fills") == 0
+    assert await pool.fetchval(
+        "SELECT count(*) FROM order_events WHERE reason='recover_deferred'") == 1
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='exec_deferred' "
+        "AND payload->>'error'='AttributeError'") == 1
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='exec_expired'") == 0
+    assert fake.submits == []                           # the venue got no order
