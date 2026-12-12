@@ -144,3 +144,44 @@ PY
 - `docs/TEST-REPORT-2026-12-12.md` — this report
 
 No backend trading logic, frontend, DB schema, or eval code was otherwise modified.
+
+## Addendum — C4 live testnet attempts (2026-12-12)
+
+Four authorized attempts were made against Hyperliquid **testnet**, all through the app's
+gate → approval → executor path. Each stopped under the hard-stop rules; the account ended
+flat at 500.0 USDC every time and no local position was left behind.
+
+### Defects found and fixed by the live attempts
+1. `cloid` passed to the SDK as `str` → `AttributeError` before signing. Fixed with a typed
+   `hyperliquid.utils.types.Cloid`; the venue now echoes the cloid in its ack.
+2. `triggerPx` passed as `str` → SDK `float_to_wire` `ValueError`; **no protective stop ever
+   reached the venue**. Fixed with floats at the wire boundary + a test that drives the real
+   SDK serializer.
+3. `reduce_only` was not forwarded to the venue order (DB true, wire false). Fixed and tested.
+4. A fill ack was recorded without corroboration. Now `verify_ack` requires `orderStatus` or
+   `fills_by_cloid` to confirm; a contradiction leaves the order non-terminal, writes
+   `ack_unverified` + `exec_unverified`, and returns `deferred` — no phantom position.
+5. Operator resolution (`--resolve-order ... --state expired --reason ...`) added for audited
+   divergence cleanup; `filled -> expired` is the single operator-only edge.
+
+### Blocker: testnet `/exchange` acks are not reflected in `/info`
+Raw SDK diagnostic (bypassing app parsing), valid integer tick, $10.59 BTC IOC:
+
+```
+/exchange -> {"status":"ok","response":{"type":"order","data":{"statuses":[
+  {"filled":{"totalSz":"0.00022","avgPx":"48109.0","oid":67015322317,
+             "cloid":"0xcdcd…cdcd"}}]}}}
+/info orderStatus (cloid and oid) -> unknownOid   at t+1s, +3s, +8s
+/info userFills                  -> []            (zero fills ever)
+/info clearinghouseState         -> accountValue 500.0, positions []
+```
+
+A resting GTC bid was likewise acked `{"resting":{"oid":67015352960,...}}`, but
+`openOrders` stayed `[]`; the cancel was acked `"success"` with no ledger change.
+No `/etc/hosts` override, no proxy, same nginx host for both endpoints. Spot→perp transfers
+*do* reflect in `/info`, so the inconsistency is specific to order handling on testnet.
+
+Conclusion: live order verification is blocked by the venue environment, not by application
+code. Paper venue execution is fully proven (entry fill, venue-sized reduce-only stop,
+positions, latency, kill cancel, reconciliation). Testnet evidence (address + order ids) must
+be re-attempted when the venue ledger is consistent, or with a fresh testnet account.

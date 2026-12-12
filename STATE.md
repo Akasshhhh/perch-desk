@@ -5,12 +5,12 @@
 
 ## Current Focus
 
-C4 **implementation** complete and independently reviewed (paper + read-only testnet proven). Next: the supervised **testnet round trip** — awaiting explicit operator authorization.
+C4 **implementation** complete and independently reviewed (paper proven; read-only testnet proven). Live testnet round trip **blocked by a venue fault**: `/exchange` acks fills/rests/cancels that `/info` never reflects (balance unchanged). Next: **C5** thin web app while the venue issue is retried separately.
 
 ## Next Command
 
 ```
-Authorize venue-ops testnet round trip: small BTC order with venue stop -> partial close -> kill switch -> restart reconcile
+/slice C5
 ```
 
 ## Done
@@ -67,7 +67,7 @@ Authorize venue-ops testnet round trip: small BTC order with venue stop -> parti
 - [x] Tick/lot/min-notional/nonce handling — 5 sig figs, `6-szDecimals` decimals, floor then min-notional re-check, per-symbol lock
 - [x] Reduce-only trigger stops resting on venue — separate `order_role='stop'` row, own cloid, parent link, sized to filled
 - [x] Latency p50/p95 stored and reported — `latency_samples` + `GET /api/exec/latency`; honest percentiles need intra-hour live runs
-- [ ] Testnet: open with stop, partial close, kill switch, restart reconciled — **PENDING explicit authorization; no live order placed yet**
+- [ ] Testnet: open with stop, partial close, kill switch, restart reconciled — **BLOCKED BY VENUE**: 4 authorized attempts stopped safely; `/exchange` acks fills/rests/cancels that `/info` denies (zero fills, balance unchanged). Account flat at 500 USDC; no local position. See `docs/TEST-REPORT-2026-12-12.md` addendum.
 - [ ] Mainnet profile: reads account, refuses to trade while locked — refuse-while-locked proven with zero keys; account read pending a mainnet key
 
 ### C5 — Web app
@@ -133,6 +133,8 @@ Authorize venue-ops testnet round trip: small BTC order with venue stop -> parti
 21. C4: `settings.network` is process-global — run a single uvicorn worker (or move to a DB row) before scaling out; `/api/network` untested under concurrency.
 22. C4: operator auth is one shared password (no per-user roles/sessions) until C5; unlock is app-level (DB row + password), not an HSM boundary.
 23. C4: kill pass places a protective reduce-only stop after cancelling — intentional; on testnet it is a real venue write only with `--apply`.
+24. **Testnet venue inconsistency (external blocker)**: `/exchange` returns real-shaped filled/resting/cancel acks, but `/info` reports `unknownOid`, zero fills, unchanged balance. Reproduced with the raw SDK bypassing app parsing, valid tick, no proxy/hosts override. Transfers do reflect; order handling does not. Re-attempt testnet evidence when the venue ledger is consistent or with a fresh account. Evidence: test-report addendum.
+25. C4 live fixes landed from the attempts: typed `Cloid`, float wire numerics (`triggerPx`), reduce-only forwarding, ack verification (`verify_ack`), operator `--resolve-order`. Testnet orders from failed attempts are terminal; local position 0.
 
 ## Decisions This Session
 
