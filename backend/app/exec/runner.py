@@ -21,7 +21,8 @@ Order of operations (each one refuses rather than guesses):
 10. record latency from the gate's market-data timestamp to the venue ack.
 
 A timeout is never a resubmit: the order is looked up by cloid AND its fills first
-(B5), and only a venue that knows nothing about it lets the row expire.
+(B5), and only a venue that ANSWERS "no such order, no fills" lets the row expire —
+a lookup that could not be made leaves the row live so the retry reuses its cloid.
 """
 import json
 import logging
@@ -363,8 +364,16 @@ async def _absorb(pool: asyncpg.Pool, order_id: UUID, *, venue: Venue, network: 
     The venue is asked twice — `orderStatus` for the state/oid and the fills feed
     for what actually traded — because a status alone cannot tell a filled order
     from an unknown one, and "unknown" must never mean "expired" when fills exist.
-    Fills land with their position movement in the transition transaction, and the
-    stop is re-synced afterwards. Nothing here ever resubmits.
+
+    "Couldn't ask" is not "the venue has nothing": a timeout or 5xx leaves the row
+    in its current non-terminal state with a `recover_deferred` record, because
+    expiring it would free the cloid and the retry would send a SECOND order while
+    the first may still be live on the venue. Only a successful, explicit unknown
+    answer with no fills may expire.
+
+    Fills land with their position movement in the transition transaction; when the
+    venue reports its own fill ids they supersede the ack-derived aggregate for the
+    same cloid, so the size is never counted twice. Nothing here ever resubmits.
     """
     row = await pool.fetchrow(
         """SELECT id, run_id, cloid, symbol, side, size, state, filled_size, stop_price,
@@ -374,20 +383,39 @@ async def _absorb(pool: asyncpg.Pool, order_id: UUID, *, venue: Venue, network: 
         raise KeyError(f"no order {order_id}")
     run_id = run_id or row["run_id"]
 
-    status, fills = None, []
+    status, fills, errors = None, [], []
     try:
         status = await venue.order_status_by_cloid(row["cloid"])
-    except Exception:  # noqa: BLE001 — recovery must never mask the outcome
+    except Exception as e:  # noqa: BLE001 — recovery must never mask the outcome
         log.exception("cloid lookup failed for %s", row["cloid"])
+        errors.append(f"order_status: {type(e).__name__}")
     try:
         fills = await venue.fills_by_cloid(row["cloid"]) or []
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
         log.exception("fill lookup failed for %s", row["cloid"])
+        errors.append(f"fills: {type(e).__name__}")
 
     vstatus, oid = _venue_truth(status)
     fill_rows = _fill_rows(fills, row["cloid"], network, row["symbol"], row["side"])
     venue_total = sum((f["size"] for f in fill_rows), Decimal(0))
     filled_total = max(venue_total, Decimal(row["filled_size"] or 0))
+
+    if errors and not fill_rows:
+        # Defer: leave the state alone, keep the cloid in play, surface the reason.
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO order_events (order_id, from_state, to_state, reason,
+                                             payload)
+                   VALUES ($1,$2,$2,'recover_deferred',$3)""",
+                order_id, row["state"],
+                json.dumps({"errors": errors, "venue_status": vstatus}))
+            await audit(conn, actor=actor, actor_type="system", action="recover_deferred",
+                        network=network, run_id=run_id, order_id=order_id,
+                        payload={"cloid": row["cloid"], "state": row["state"],
+                                 "errors": errors})
+        return ExecResult(status="deferred", order_id=order_id, state=row["state"],
+                          reason=f"venue lookup failed ({', '.join(errors)}); row left "
+                                 f"{row['state']}, cloid {row['cloid']} still reusable")
 
     if vstatus is None and not fill_rows:
         if not expire_when_absent:
@@ -434,16 +462,21 @@ async def _recover(pool: asyncpg.Pool, venue: Venue, order_id: UUID, cloid: str,
     """A submit timeout is not a failure to retry: ask the venue about the cloid.
 
     The cloid's status AND its fills decide the outcome. Expiring is only allowed
-    when the venue confirms no such order AND no fills, because expiring a filled
-    order would leave the gate reading flat while the venue holds a position.
+    when the venue ANSWERS that no such order and no fills exist, because expiring a
+    filled order would leave the gate reading flat while the venue holds a position.
+
+    When the lookup itself fails, nothing is decided: the row keeps its non-terminal
+    state (so its cloid is reused, never re-issued) and the caller gets `deferred`.
     """
     result = await _absorb(pool, order_id, venue=venue, network=network, run_id=run_id,
                            actor="executor", reason="recovered_by_cloid",
                            expire_when_absent=True)
     expired = result.state == "expired"
+    deferred = result.status == "deferred"
     async with pool.acquire() as conn:
         await audit(conn, actor="executor", actor_type="system",
-                    action="exec_expired" if expired else "exec_recovered",
+                    action=("exec_expired" if expired
+                            else "exec_deferred" if deferred else "exec_recovered"),
                     network=network, run_id=run_id, order_id=order_id,
                     payload={"intent_id": str(intent_id), "cloid": cloid,
                              "state": result.state, "error": type(err).__name__,
@@ -452,6 +485,11 @@ async def _recover(pool: asyncpg.Pool, venue: Venue, order_id: UUID, cloid: str,
         return ExecResult(status="refused", order_id=order_id, state="expired",
                           reason=f"submit_timeout: {type(err).__name__}; venue confirms no "
                                  f"order and no fills for cloid {cloid}")
+    if deferred:
+        return ExecResult(status="deferred", order_id=order_id, state=result.state,
+                          reason=f"submit_timeout: {type(err).__name__}; the venue could "
+                                 f"not be asked ({result.reason}); row left {result.state} "
+                                 f"and cloid {cloid} is reused, not re-issued")
     return ExecResult(status="executed", order_id=order_id, state=result.state,
                       reason="recovered from the venue's state + fills after a submit "
                              "timeout (nothing was resubmitted)",
@@ -472,9 +510,12 @@ async def ingest_order(pool: asyncpg.Pool, order_id: UUID, *, venue: Venue,
     result = await _absorb(pool, order_id, venue=venue, network=row["network"],
                            run_id=row["run_id"], actor=actor, reason="fill_ingested")
     async with pool.acquire() as conn:
-        await audit(conn, actor=actor, actor_type="system", action="fills_ingested",
+        await audit(conn, actor=actor, actor_type="system",
+                    action=("ingest_deferred" if result.status == "deferred"
+                            else "fills_ingested"),
                     network=row["network"], run_id=row["run_id"], order_id=order_id,
-                    payload={"state": result.state, "filled_size": result.filled_size})
+                    payload={"state": result.state, "filled_size": result.filled_size,
+                             "reason": result.reason})
     return result
 
 

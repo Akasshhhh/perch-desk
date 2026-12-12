@@ -90,7 +90,8 @@ class FakeVenue:
                  timeout: bool = False, venue_has_order: bool = False,
                  open_orders: list | None = None, fill_size: Decimal | None = None,
                  venue_status: str | None = None, venue_fills: list | None = None,
-                 cancel_ok: bool = True, no_price: bool = False):
+                 cancel_ok: bool = True, no_price: bool = False,
+                 lookup_fails: bool = False):
         self.sz = sz_decimals
         self.ack = ack
         # A submit timeout hits the FIRST order only: the stop that follows a
@@ -102,6 +103,7 @@ class FakeVenue:
         self.venue_fills = venue_fills or []
         self.cancel_ok = cancel_ok
         self.no_price = no_price
+        self.lookup_fails = lookup_fails
         self.submits: list[VenueOrder] = []
         self.cancelled: list[str] = []
         self._open = open_orders or []
@@ -148,12 +150,16 @@ class FakeVenue:
         return {"network": self.network}
 
     async def order_status_by_cloid(self, cloid: str) -> dict | None:
+        if self.lookup_fails:
+            raise TimeoutError("simulated orderStatus outage")
         status = self.venue_status or ("open" if self.venue_has_order else None)
         if status is None:
             return None
         return {"status": "order", "order": {"status": status, "oid": "9001"}}
 
     async def fills_by_cloid(self, cloid: str) -> list[dict]:
+        if self.lookup_fails:
+            raise TimeoutError("simulated fills outage")
         return list(self.venue_fills)
 
     async def aclose(self) -> None:
@@ -1375,4 +1381,51 @@ async def test_partial_order_that_fills_more_keeps_ingesting(pool):
     assert await pool.fetchval(
         """SELECT count(*) FROM order_events
             WHERE order_id=$1 AND reason='fill_ingested'""", first.order_id) == 1
+
+
+async def test_lookup_failure_never_expires_and_keeps_the_cloid(pool):
+    """Blocker 2: "couldn't ask" is not "the venue has nothing". A transient outage
+    must leave the row live so the retry reuses the same cloid."""
+    _run_id, intent = await seed_run(pool, with_ticket=False, notional="200")
+    await pool.execute(
+        "INSERT INTO approvals (intent_id, run_id, status) VALUES ($1,$2,'approved')",
+        intent.intent_id, intent.run_id)
+    fake = FakeVenue(timeout=True, lookup_fails=True)
+    res = await execute_approved(pool, intent.intent_id, venue=fake)
+
+    assert res.status == "deferred"
+    assert res.state == "submitted" and "could not be asked" in res.reason
+    order = await pool.fetchrow("SELECT state, cloid, attempt FROM orders")
+    assert order["state"] == "submitted"                          # not expired
+    # the attempt is not consumed: a retry would reuse this cloid, not issue a new one
+    assert await om.next_attempt(pool, intent.intent_id, "entry", NET) == order["attempt"]
+    assert await pool.fetchval(
+        "SELECT count(*) FROM order_events WHERE reason='recover_deferred'") == 1
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='recover_deferred'") == 1
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='exec_expired'") == 0
+    assert await pool.fetchval("SELECT count(*) FROM fills") == 0
+
+
+async def test_explicit_unknown_expires_and_the_retry_takes_the_next_attempt(pool):
+    """The mirror case: the venue ANSWERS that it has no order and no fills."""
+    _run_id, intent = await seed_run(pool, with_ticket=False, notional="200")
+    await pool.execute(
+        "INSERT INTO approvals (intent_id, run_id, status) VALUES ($1,$2,'approved')",
+        intent.intent_id, intent.run_id)
+    first = await execute_approved(pool, intent.intent_id, venue=FakeVenue(timeout=True))
+    assert first.status == "refused" and first.state == "expired"
+    assert "venue confirms no order and no fills" in first.reason
+
+    await pool.execute("UPDATE approvals SET claimed_at=NULL WHERE intent_id=$1",
+                       intent.intent_id)
+    second = await execute_approved(pool, intent.intent_id, venue=FakeVenue())
+    assert second.status == "executed" and second.state == "filled"
+    rows = await pool.fetch(
+        """SELECT attempt, cloid, state FROM orders
+            WHERE intent_id=$1 AND order_role='entry' ORDER BY attempt""", intent.intent_id)
+    assert [r["attempt"] for r in rows] == [0, 1]
+    assert rows[0]["cloid"] != rows[1]["cloid"]
+    assert [r["state"] for r in rows] == ["expired", "filled"]
 
