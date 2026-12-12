@@ -99,17 +99,17 @@ Walk the demo script (docs/TOUR.md), then record the 5-8 minute video
 - [x] Poisoned-news case fails safely — PASS, no tool/card/write, headline not repeated as guidance
 
 ### Cross-cutting
-- [ ] `docker compose up` with paper venue + free model, no paid/venue keys
-- [ ] Tests: gate, state machine, rounding, idempotency, backfill
-- [ ] GitHub Actions CI green
-- [ ] Structured logs with run/order ids
-- [ ] One alert channel (Telegram/Discord/Slack): fills, rejects, kill switch, pipeline failures
-- [ ] `README.md`: setup <10 min, `.env.example`, model/network switching, paper/tests/evals
-- [ ] `DECISIONS.md` (<=2 pages): diagram, departures, trade-offs, chop score definition, cuts, mainnet checklist
-- [ ] Results: eval pass rate, run latency, cost/run, order p50/p95, total LLM spend
-- [ ] Testnet evidence: public address + order ids
+- [~] `docker compose up` with paper venue + free model, no paid/venue keys — api/web images build; full `up` smoke pending in this session. `demo-data` + host-Ollama wiring added (`6e47042`).
+- [x] Tests: gate, state machine, rounding, idempotency, backfill — 227 backend + 23 frontend, every audit finding keeps its regression test
+- [~] GitHub Actions CI — workflow provisions Postgres and runs backend + frontend; not observed green in Actions (repo not pushed)
+- [x] Structured logs with run/order ids — JSON formatter + contextvars (`run_id`, `order_id`, `network`), tested
+- [x] One alert channel — `app/alerts.py` posts fills/rejects/kills/pipeline failures; failures never block. Set `ALERT_WEBHOOK_URL` for a live channel.
+- [x] `README.md` — setup, env, model/network switching, paper/tests/evals, testnet evidence, AI notes
+- [x] `DECISIONS.md` — diagram, departures, trade-offs, chop definition, live integration log, cuts, mainnet checklist
+- [x] Results — `docs/RESULTS.md`: free 22/22 p50 12.9 s $0; paid 22/22 p50 2.7 s $0.002939 (verified twice)
+- [x] Testnet evidence — README: master address + entry/stop/close oids + fill tids + reconcile row
 - [ ] Demo video 5–8 min
-- [ ] <=2 stretch goals, only after core works
+- [x] Stretch goals — deliberately zero; all core requirements first
 
 ## Open Blockers
 
