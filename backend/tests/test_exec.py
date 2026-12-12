@@ -1429,3 +1429,42 @@ async def test_explicit_unknown_expires_and_the_retry_takes_the_next_attempt(poo
     assert rows[0]["cloid"] != rows[1]["cloid"]
     assert [r["state"] for r in rows] == ["expired", "filled"]
 
+
+
+async def test_kill_cancel_ingests_the_partial_fill_before_cancelling(pool, monkeypatch):
+    """Blocker 3: cancelling before ingesting orphans a partial fill and the local
+    position understates the venue until a later reconcile."""
+    _run_id, intent = await seed_run(pool, with_ticket=False, notional="500")
+    await pool.execute(
+        "INSERT INTO approvals (intent_id, run_id, status) VALUES ($1,$2,'approved')",
+        intent.intent_id, intent.run_id)
+    first = await execute_approved(pool, intent.intent_id,
+                                   venue=FakeVenue(fill_size=Decimal("2")))
+    assert first.state == "partially_filled"
+
+    # the venue executed one more fill the executor has not seen yet
+    venue = FakeVenue(venue_status="open",
+                      venue_fills=[{"tid": "k1", "px": "100", "sz": "2", "fee": "0.1"},
+                                   {"tid": "k2", "px": "100", "sz": "1", "fee": "0.1"}])
+    monkeypatch.setattr(rec, "build_venue", lambda *a, **k: venue)
+    report = await kill.engage(pool, NET, actor="operator", reason="operator halt",
+                               cancel_apply=True)
+
+    assert report["failed"] == []
+    entry = await pool.fetchrow("SELECT state, filled_size FROM orders WHERE id=$1",
+                                first.order_id)
+    assert entry["state"] == "cancelled"                    # cancelled, after the fill
+    assert Decimal(entry["filled_size"]) == 3
+    pos = await pool.fetchrow("SELECT size FROM positions WHERE network=$1 AND symbol='BTC'",
+                              NET)
+    assert Decimal(pos["size"]) == 3                        # the fill was not orphaned
+    live_stop = await pool.fetchrow(
+        """SELECT size, state, reduce_only FROM orders
+            WHERE parent_order_id=$1 AND order_role='stop'
+              AND state <> ALL($2::text[])""", first.order_id, sorted(om.TERMINAL))
+    assert live_stop is not None and Decimal(live_stop["size"]) == 3
+    assert live_stop["state"] == "acknowledged" and live_stop["reduce_only"] is True
+    assert await pool.fetchval(
+        "SELECT count(*) FROM orders WHERE state IN ('submitted','acknowledged',"
+        "'partially_filled') AND order_role='entry'") == 0
+
