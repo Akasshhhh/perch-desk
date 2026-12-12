@@ -1,5 +1,8 @@
 .PHONY: up down logs test eval backfill kill fmt lint
 
+# Override for a venv: `make eval PY=backend/.venv/bin/python`
+PY ?= python
+
 up:
 	docker compose up --build
 
@@ -10,12 +13,12 @@ logs:
 	docker compose logs -f api web
 
 test:
-	cd backend && pytest -q
+	cd backend && $(PY) -m pytest -q
 	cd frontend && npm test -- --runInBand
 
 eval:
-	cd evals && python -m evals.run --profile free
-	cd evals && python -m evals.run --profile paid
+	$(PY) -m evals.run --profile free
+	$(PY) -m evals.run --profile paid
 
 backfill:
 	cd backend && python -m app.backfill --days 30 --symbols BTC,ETH,SOL
