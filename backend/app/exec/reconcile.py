@@ -343,7 +343,18 @@ async def resolve_order(pool: asyncpg.Pool, order_id: UUID, *, state: str, reaso
                                  "from_state": row["state"],
                                  "filled_size_before": str(row["filled_size"]),
                                  "note": "operator resolution; no venue write"},
-                        drop_fabricated_for=row["cloid"], clamp_fabricated=True)
+                        drop_fabricated_for=row["cloid"], clamp_fabricated=True,
+                        # audited in the SAME transaction as the resolution
+                        audit_entry={"actor": actor, "actor_type": "operator",
+                                     "action": "order_resolved",
+                                     "network": row["network"], "run_id": row["run_id"],
+                                     "order_id": order_id,
+                                     "payload": {"cloid": row["cloid"],
+                                                 "from_state": row["state"],
+                                                 "state": target, "reason": reason,
+                                                 "filled_size_before":
+                                                     str(row["filled_size"]),
+                                                 "note": "no venue write"}})
 
     after = await pool.fetchrow(
         """SELECT state, filled_size,
@@ -359,10 +370,6 @@ async def resolve_order(pool: asyncpg.Pool, order_id: UUID, *, state: str, reaso
            "fills_remaining": after["fills"],
            "position_after": str(position) if position is not None else "0",
            "reason": reason, "actor": actor}
-    async with pool.acquire() as conn:
-        await audit(conn, actor=actor, actor_type="operator", action="order_resolved",
-                    network=row["network"], run_id=row["run_id"], order_id=order_id,
-                    payload=out)
     return out
 
 

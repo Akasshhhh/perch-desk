@@ -652,11 +652,18 @@ async def _settle(pool: asyncpg.Pool, venue: Venue, intent: OrderIntent, order_i
     if mark_ts is not None:
         latency_ms = max(0, int((ack.ack_ts - mark_ts).total_seconds() * 1000))
         sets["latency_ms"] = latency_ms
-    row = await om.transition(pool, order_id, to_state, reason=state_reason or "venue_ack",
-                              payload={"venue_oid": ack.venue_oid,
-                                       "filled": str(ack.filled_size),
-                                       "fills": len(fill_rows), "resting": ack.resting},
-                              sets=sets, fill=fill, fills=fill_rows)
+    row = await om.transition(
+        pool, order_id, to_state, reason=state_reason or "venue_ack",
+        payload={"venue_oid": ack.venue_oid, "filled": str(ack.filled_size),
+                 "fills": len(fill_rows), "resting": ack.resting},
+        sets=sets, fill=fill, fills=fill_rows,
+        # The ack's audit entry commits WITH the state move: no window where the
+        # order moved and the audit log never heard about it.
+        audit_entry={"actor": "executor", "actor_type": "system", "action": "order_ack",
+                     "network": network, "run_id": run_id, "order_id": order_id,
+                     "payload": {"intent_id": str(intent_id), "cloid": cloid,
+                                 "state": to_state, "latency_ms": latency_ms,
+                                 "filled": str(ack.filled_size), "mark": str(ref)}})
 
     if latency_ms is not None and mark_ts is not None:
         async with pool.acquire() as conn:
@@ -666,12 +673,6 @@ async def _settle(pool: asyncpg.Pool, venue: Venue, intent: OrderIntent, order_i
                    VALUES ($1,$2,$3,$4,$5)""",
                 order_id, network, mark_ts, ack.ack_ts, latency_ms)
 
-    async with pool.acquire() as conn:
-        await audit(conn, actor="executor", actor_type="system", action="order_ack",
-                    network=network, run_id=run_id, order_id=order_id,
-                    payload={"intent_id": str(intent_id), "cloid": cloid,
-                             "state": row["to_state"], "latency_ms": latency_ms,
-                             "filled": str(ack.filled_size), "mark": str(ref)})
     return ExecResult(status="executed", order_id=order_id, state=row["to_state"],
                       filled_size=str(ack.filled_size) if ack.filled_size else None,
                       avg_price=str(ack.avg_price) if ack.avg_price else None,
@@ -812,16 +813,16 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
         return StopOutcome(order_id=stop_id, created=True, state="submitted",
                            size=filled, trigger_price=stop_px_rounded)
     if not ack.accepted:
-        await om.transition(pool, stop_id, "rejected", reason="stop_venue_reject",
-                            payload={"reject_reason": ack.reject_reason},
-                            sets={"reject_reason": ack.reject_reason})
-        async with pool.acquire() as conn:
-            await audit(conn, actor=actor, actor_type="system",
-                        action="stop_rejected", network=network, run_id=run_id,
-                        order_id=stop_id,
-                        payload={"parent_order_id": str(parent_id),
-                                 "trigger": str(stop_px_rounded),
-                                 "reject_reason": ack.reject_reason})
+        await om.transition(
+            pool, stop_id, "rejected", reason="stop_venue_reject",
+            payload={"reject_reason": ack.reject_reason},
+            sets={"reject_reason": ack.reject_reason},
+            audit_entry={"actor": actor, "actor_type": "system",
+                         "action": "stop_rejected", "network": network, "run_id": run_id,
+                         "order_id": stop_id,
+                         "payload": {"parent_order_id": str(parent_id),
+                                     "trigger": str(stop_px_rounded),
+                                     "reject_reason": ack.reject_reason}})
         return StopOutcome(order_id=stop_id, created=True, state="rejected",
                            size=filled, trigger_price=stop_px_rounded, ack=ack)
     to_state, state_reason = om.next_state_for_ack(ack, tif="Gtc", size=filled)
@@ -838,15 +839,15 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
                      "size": Decimal(ack.filled_size),
                      "fee_usd": Decimal(ack.fee_usd or 0),
                      "venue_fill_id": ack.venue_fill_id or f"{cloid}:0"}
-    await om.transition(pool, stop_id, to_state, reason=state_reason or "stop_resting",
-                        payload={"venue_oid": ack.venue_oid, "stop": str(stop_px_rounded)},
-                        sets={"venue_oid": ack.venue_oid}, fill=stop_fill)
-    async with pool.acquire() as conn:
-        await audit(conn, actor=actor, actor_type="system", action="stop_placed",
-                    network=network, run_id=run_id, order_id=stop_id,
-                    payload={"parent_order_id": str(parent_id),
-                             "stop": str(stop_px_rounded), "cloid": cloid,
-                             "state": to_state, "size": str(filled)})
+    await om.transition(
+        pool, stop_id, to_state, reason=state_reason or "stop_resting",
+        payload={"venue_oid": ack.venue_oid, "stop": str(stop_px_rounded)},
+        sets={"venue_oid": ack.venue_oid}, fill=stop_fill,
+        audit_entry={"actor": actor, "actor_type": "system", "action": "stop_placed",
+                     "network": network, "run_id": run_id, "order_id": stop_id,
+                     "payload": {"parent_order_id": str(parent_id),
+                                 "stop": str(stop_px_rounded), "cloid": cloid,
+                                 "state": to_state, "size": str(filled)}})
     return StopOutcome(order_id=stop_id, created=True, state=to_state, size=filled,
                        trigger_price=stop_px_rounded, ack=ack)
 

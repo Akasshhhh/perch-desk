@@ -2515,3 +2515,34 @@ async def test_reconcile_reports_a_fill_mismatch_and_never_overwrites(pool):
     # report only: the local row is untouched
     assert Decimal(await pool.fetchval(
         "SELECT filled_size FROM orders WHERE network='testnet'")) == 5
+
+
+# --- S10: the audit entry commits with the state it describes -----------------
+
+
+async def test_the_audit_entry_commits_inside_the_transition_transaction(pool, monkeypatch):
+    """A crash between `transition()` and a later audit write leaves a state change
+    nothing recorded. The audit is written in the same transaction: if it fails, the
+    move is rolled back with it."""
+    async with pool.acquire() as conn:
+        order_id = await om.insert_order(
+            conn, intent_id=uuid4(), run_id=None, network=NET, symbol="BTC", side="buy",
+            order_type="market", tif="Ioc", size=Decimal("1"), price=Decimal("100"),
+            leverage=None, stop_price=None, take_profit=None, reduce_only=False,
+            cloid="0x" + "ef" * 16, gate_verdict_id=None, mark_ts=None)
+    entry = {"actor": "executor", "actor_type": "system", "action": "order_checked",
+             "network": NET, "order_id": order_id, "payload": {"note": "test"}}
+    await om.transition(pool, order_id, "checked", reason="t", audit_entry=entry)
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='order_checked'") == 1
+
+    async def boom(*_a, **_k):
+        raise RuntimeError("audit unavailable")
+
+    monkeypatch.setattr(om, "audit", boom)
+    with pytest.raises(RuntimeError, match="audit unavailable"):
+        await om.transition(pool, order_id, "submitted", reason="t", audit_entry=entry)
+    assert await pool.fetchval("SELECT state FROM orders WHERE id=$1", order_id) == "checked"
+    assert await pool.fetchval(
+        """SELECT count(*) FROM order_events
+            WHERE order_id=$1 AND to_state='submitted'""", order_id) == 0

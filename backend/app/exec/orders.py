@@ -21,6 +21,7 @@ from asyncpg.exceptions import UniqueViolationError
 
 from app.config import settings
 from app.contracts import OrderState
+from app.risk.audit import audit
 
 # B7: the full table, including the terminal paths a venue adapter needs
 # (submitted->expired for a submit timeout, ack->cancelled, partial->cancelled/rejected).
@@ -139,7 +140,8 @@ async def transition(pool: asyncpg.Pool, order_id: UUID, to_state: str, *,
                      sets: dict | None = None, fill: dict | None = None,
                      fills: list[dict] | None = None,
                      drop_fabricated_for: str | None = None,
-                     clamp_fabricated: bool = False) -> asyncpg.Record:
+                     clamp_fabricated: bool = False,
+                     audit_entry: dict | None = None) -> asyncpg.Record:
     """Conditional state move + event, one transaction. Raises IllegalTransition if
     the row is not in an allowed source state (including a lost race).
 
@@ -186,6 +188,8 @@ async def transition(pool: asyncpg.Pool, order_id: UUID, to_state: str, *,
                 await apply_fill(conn, order_id=order_id, **fill)
             for f in fills or ():
                 await apply_fill(conn, order_id=order_id, **f)
+            if audit_entry is not None:
+                await audit(conn, **audit_entry)
             return row
 
 
