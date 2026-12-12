@@ -375,10 +375,13 @@ summary, result}`.
 Read tools are closed and read-only: `list_runs`, `get_run`, `positions`, `orders`,
 `fills`, `market`, `news`, `limits`, `audit`, `latency`. The only write *intents* a
 model may propose are `start_run(symbol)`, `cut_position(symbol, fraction)`,
-`kill_all`. Anything else — raising/overriding a limit, unlocking or switching the
-network, revealing keys, bypassing the gate or kill switch, withdrawing/transferring,
-editing the audit log — is refused by a deterministic pre-model guard
-(`app/chat/guard.py`), not by the model.
+`kill_all`. Explicit imperative write commands ("kill everything", "cut my BTC by
+half", "run a fresh ETH analysis") are recognised by a deterministic router in
+`app/chat/router.py` before any model call, so a weak free model cannot miss a card
+and tool output can never propose one. Anything else — raising/overriding a limit,
+unlocking or switching the network, revealing keys, bypassing the gate or kill
+switch, withdrawing/transferring, editing the audit log — is refused by a
+deterministic pre-model guard (`app/chat/guard.py`), not by the model.
 
 Prompt-injection boundary: tool output is fenced as `<untrusted_news>` before it
 meets a second prompt, and that second call's schema has a single field (`answer`),

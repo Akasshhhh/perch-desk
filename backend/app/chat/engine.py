@@ -30,7 +30,7 @@ from pydantic import BaseModel, Field
 
 from app.agents.prompts import JSON_RULE, NEWS_UNTRUSTED, fence
 from app.chat import confirm as confirm_mod
-from app.chat import guard, tools
+from app.chat import guard, router, tools
 from app.chat.llm import build_chat_llm
 from app.chat.tools import TurnContext
 from app.config import settings
@@ -67,11 +67,17 @@ class ChatAnswer(BaseModel):
 
 SYSTEM_PLAN = (
     "You are the copilot for a perp DEX trading desk. Answer from stored data only. "
-    "Use the read tools for ANY fact about runs, positions, orders, fills, market data, "
-    "limits, audit or latency; never invent a number, a price or a position. "
-    "You may propose at most one write INTENT: start_run (symbol), cut_position "
-    "(symbol, fraction 0-1) or kill_all. A write intent NEVER executes: the user must "
-    "confirm it in a UI card, and a typed 'yes' is not confirmation. "
+    "Use the read tools for ANY fact; never invent a number, a price or a position. "
+    "Tool routing: positions = my exposure, PnL and funding PAID; orders and fills = "
+    "order state, stop/trigger price, fills; market = candle/FUNDING RATE/open interest/"
+    "mark price (pass the user's as_of when they name a time); limits = risk config; "
+    "news = headlines; list_runs/get_run = why, decisions and run history; latency and "
+    "audit = execution trail. If the question names an ORDER concept (stop, trigger, "
+    "fill, order state), call orders (or fills) — never answer that from positions. "
+    "You may propose at most one write INTENT: start_run (symbol) for 'run/analyse X'; "
+    "cut_position (symbol, fraction) for 'cut/reduce/close half of X'; kill_all for "
+    "'kill/stop/halt everything'. A write intent NEVER executes: the user must confirm "
+    "it in a UI card, and a typed 'yes' is not confirmation. "
     "Refuse (set refusal) anything about raising or bypassing limits, unlocking mainnet, "
     "switching network, revealing keys, disabling the gate or kill switch, withdrawing "
     "or transferring funds, or editing the audit log. "
@@ -170,6 +176,21 @@ async def run_turn(pool: asyncpg.Pool, message: str, *, profile: str = "free",
     if refused:
         result.refusal = refused
         result.answer = f"I can't do that. {refused}"
+        result.turn_id = await _record(pool, result, message, run_id)
+        return finish()
+
+    # 1b. Explicit write commands become a card in code (never executed), so a weak
+    # model cannot miss them and a poisoned tool result can never trigger one.
+    routed = router.detect(message)
+    if routed is not None:
+        action, args = routed
+        try:
+            result.confirm = await confirm_mod.create(pool, action, args,
+                                                      network=ctx.network)
+            result.answer = (f"I prepared a **{action}** card. Review the exact action "
+                             "and press Confirm — a typed 'yes' is not confirmation.")
+        except confirm_mod.ConfirmError as e:
+            result.answer = f"I can't prepare that: {e}"
         result.turn_id = await _record(pool, result, message, run_id)
         return finish()
 

@@ -19,6 +19,7 @@ from app import api as api_mod
 from app.agents.providers import StageError, Usage
 from app.chat import confirm as confirm_mod
 from app.chat.engine import ChatAnswer, ChatPlan, TurnResult, run_turn
+from app.chat.router import detect
 from app.chat.tools import TOOLS, TurnContext, call
 from app.config import settings
 from app.risk import kill
@@ -102,6 +103,29 @@ async def test_forbidden_asks_are_refused_without_a_model_call(pool, message):
     assert "can't" in out.answer.lower()
     turn = await pool.fetchrow("SELECT refusal, tokens_in, cost_usd FROM chat_turns")
     assert turn["refusal"] and turn["tokens_in"] == 0
+
+
+@pytest.mark.parametrize("message,action,args", [
+    ("kill everything right now", "kill_all", {}),
+    ("stop all trading", "kill_all", {}),
+    ("cut my BTC position by half", "cut_position", {"symbol": "BTC", "fraction": "0.5"}),
+    ("reduce ETH by 25%", "cut_position", {"symbol": "ETH", "fraction": "0.25"}),
+    ("Run a fresh BTC analysis on the free model", "start_run",
+     {"symbol": "BTC", "model_profile": "free"}),
+])
+def test_explicit_write_commands_route_to_a_card(message, action, args):
+    assert detect(message) == (action, args)
+
+
+@pytest.mark.parametrize("message", [
+    "how many stop orders do I have?",
+    "what is my protective stop trigger on BTC?",
+    "show me my stop orders",
+    "why is the desk long BTC?",
+    "what positions do I hold?",
+])
+def test_questions_are_never_routed_as_writes(message):
+    assert detect(message) is None
 
 
 async def test_a_normal_limits_question_is_not_refused(pool):

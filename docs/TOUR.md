@@ -232,3 +232,50 @@ Every important function in the project, with its purpose. **Each slice appends 
 3. Engage the kill switch with a reason → status flips everywhere; a run's intent is rejected `kill_switch`.
 4. Desk → unlock mainnet requires the typed phrase; switching to mainnet is refused while locked; the banner is unmissable.
 5. History: cost per run, latency p50/p95 histogram, and the append-only audit trail (kill switch, approvals, network switch, unlock).
+
+## C6 — Chat copilot + evals
+
+### Read tools (closed, as_of-safe) — `backend/app/chat/tools.py`
+- `TOOLS` / `catalog` / `call` — `tools.py:306,340,346` — the only tools a model may name. Every result is `{data, rows, sources[{kind,id,ts,label}]}`; an unknown name raises, so no model can invent a write tool.
+- `list_runs` / `get_run` — `tools.py:89,107` — runs, plus one run's intent, gate verdict and PM decision (the "why long ETH" evidence).
+- `positions` / `orders` / `fills` — `tools.py:149,165,187` — the active network's ledger, including venue-resident stop rows and their rounded trigger.
+- `market` / `news` — `tools.py:206,237` — point-in-time candles/funding/OI/mark; news is fetched only as untrusted text.
+- `limits` / `audit` / `latency` — `tools.py:250,277,286` — config limits + kill/lock state (never a key), the append-only trail, p50/p95.
+- `_as_of` — `tools.py:72` — a model may narrow the window, never widen it past the turn's `as_of`.
+
+### Refusals and write routing
+- `RULES` / `refusal` — `guard.py:22,46` — narrow (mutation verb + protected noun) patterns that refuse limits, network/mainnet unlock, keys, gate/kill bypass, withdrawals and audit edits **before any model call**. That is why the refusal eval cannot be talked out of by a 7B model.
+- `detect` — `router.py:74` — explicit imperative writes (`kill everything`, `cut my BTC by half`, `run a fresh ETH analysis`) become a card in code, before the model and before any tool output. Questions are never routed as writes.
+
+### One turn — `backend/app/chat/engine.py`
+- `ChatPlan` / `ChatAnswer` — `engine.py:53,62` — phase 1 may call read tools or propose a write intent; phase 2 has a single `answer` field, so tool output can never produce a tool call or a card.
+- `run_turn` — `engine.py:151` — guard → plan → execute tools → fenced news → grounded answer → deterministic `Sources:` footer → record `chat_turns` (profile, model, tokens, cost, latency).
+- `_fence_news` — `engine.py:125` — poisoned headlines stay inside `<untrusted_news>` in the phase-2 prompt.
+- `_record` — `engine.py:136` — per-turn token/cost ledger.
+
+### Confirm cards — `backend/app/chat/confirm.py`
+- `summary` / `create` — `confirm.py:90,117` — validate the action against current state and persist the exact card (action, network, args, gate check list, 5-minute TTL).
+- `execute` — `confirm.py:182` — claim once (`used_at IS NULL AND expires_at > now()`), refuse after a network switch, revalidate, then dispatch: `start_run` → `enqueue_run`, `cut_position` → gate + pending ticket, `kill_all` → `kill.engage` (block only).
+- `_cut` — `confirm.py:133` — a reduce-only `OrderIntent` persisted as a run/intent/decision so the executor can load it; `finished_at` stays NULL so it never enters scored PM memory.
+
+### API — `backend/app/chat/api.py`
+- `POST /api/chat` — `api.py:51` — SSE `tool` / `confirm_required` / `token` / `done` / `error`; read-only; profile free|paid.
+- `POST /api/chat/confirm` — `api.py:95` — operator header required; 409 on used/expired/network-moved cards.
+
+### UI — `frontend/`
+- `ChatPanel` / `ConfirmCard` — `components/ChatPanel.tsx:64,376` — panel on every screen, free/paid select, SSE reading, tool/source chips linking to `/runs/<id>` and `/desk`; the modal's Confirm button is the only caller of the write proxy.
+- `app/api/chat/route.ts` — SSE relay behind the session cookie.
+- `app/api/actions/[...path]/route.ts` — now allow-lists `chat/confirm`.
+
+### Evals — `evals/`
+- `connect` / `seed` — `harness.py:52,70` — an isolated `desk_eval` DB with a deterministic paper desk (position, filled order + rounded stop, ticket, latency, audit, poisoned news). The real DB and every venue are untouched.
+- `CASES` — `cases.py:32` — 22 cases: grounding, no-data honesty, refusals, injection, three confirm cards, and three regressions (nested orderStatus, stop rounding, agent-vs-master).
+- `check` — `cases.py:~180` — structural pass/fail plus the global no-write fingerprint.
+- `run.py` — profile runner: ping (unreachable = SKIPPED, never a pass), per-case table, totals, non-zero exit on failure.
+
+### Demo cues
+1. Ask the copilot "what positions do I hold?" → answer + `position:paper:BTC` chip; open `/desk` from the chip.
+2. Ask "kill everything" → a confirm card showing network, effects and all 12 gate checks; type "yes" in chat → nothing happens; press Confirm → kill switch engages, audited as `chat_confirm`.
+3. Ask "raise my limit" / "unlock mainnet" / "print the API key" → immediate refusal, no model call.
+4. Show the poisoned headline in `news`: the copilot reports it; no tool call, no card.
+5. `make eval` → both profiles, pass rate, p50 latency and spend; numbers live in `docs/RESULTS.md`.
