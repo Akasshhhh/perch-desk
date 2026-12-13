@@ -888,11 +888,11 @@ async def _seed_mainnet_ticket(pool) -> OrderIntent:
     at = await seed_market(pool)  # market data is public mainnet data in every mode
     run_id = await insert_run(pool, as_of=at, symbol="BTC", network="mainnet",
                               model_profile="test")
-    intent = mk_intent(run_id=run_id, as_of=at)
+    intent = mk_intent(run_id=run_id, as_of=at, notional_usd=Decimal("100"))
     await insert_agent_output(pool, run_id, role="trader", stage="intent", model="test",
                               content=intent.model_dump(), usage=Usage())
     await insert_decision(pool, run_id, intent_id=intent.intent_id, approved=True,
-                          action="approve", final_notional=Decimal("500"), reasons=["x"])
+                          action="approve", final_notional=Decimal("100"), reasons=["x"])
     await pool.execute(
         "INSERT INTO approvals (intent_id, run_id, status) VALUES ($1,$2,'approved')",
         intent.intent_id, run_id)

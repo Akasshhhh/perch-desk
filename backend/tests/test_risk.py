@@ -86,7 +86,7 @@ async def test_kill_switch_rejects_even_when_all_else_passes(pool):
 async def test_mainnet_locked_rejects_while_locked(pool, monkeypatch):
     await seed_fresh(pool)
     monkeypatch.setattr(settings, "network", "mainnet")
-    v = await run_gate(pool, mk_intent())  # 500 notional is inside mainnet's 1000
+    v = await run_gate(pool, mk_intent(notional_usd=Decimal("100")))  # inside the mainnet cap
     assert v.verdict == "reject"
     assert "locked" in reason_of(v, "network_locked").lower()
     assert all(c.ok for c in v.checks if c.name != "network_locked")
