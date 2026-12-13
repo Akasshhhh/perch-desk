@@ -311,6 +311,12 @@ export interface ChopScore {
   funding_z: string; oi_change_pct: string; range_pct: string;
   funding_flips: number; components: Record<string, number>; formula_version: string;
 }
+
+// GET /api/data-health → list[DataHealthRow]
+export interface DataHealthRow {
+  venue: string; symbol: string; channel: string;
+  last_ts: string | null; gap_seconds: number; stale: boolean; checked_at: string;
+}
 ```
 
 Decimal is serialized as a string in JSON to avoid float drift.

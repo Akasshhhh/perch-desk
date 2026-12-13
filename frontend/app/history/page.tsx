@@ -2,6 +2,7 @@ import { apiGet } from "@/lib/backend";
 import type { History } from "@/lib/contracts";
 import { Empty, ErrorNote, SidePill, StatusBadge, Timestamp } from "@/components/bits";
 import { Histogram } from "@/components/Histogram";
+import { DataHealthLive } from "@/components/DataHealth";
 import { money, signedUsd } from "@/lib/format";
 
 export const dynamic = "force-dynamic";
@@ -27,6 +28,8 @@ export default async function HistoryPage() {
         <b className="num">{money(h.cost.total_usd, 4)}</b> · average per run{" "}
         <b className="num">{money(h.cost.avg_usd, 4)}</b>
       </p>
+
+      <DataHealthLive />
 
       <section>
         <h2>Latency</h2>

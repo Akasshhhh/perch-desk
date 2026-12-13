@@ -180,6 +180,17 @@ export interface Desk {
   stale_seconds: number | null;
 }
 
+/** `GET /api/data-health` — one row per (venue, symbol, channel), refreshed on read. */
+export interface DataHealthRow {
+  venue: string;
+  symbol: string;
+  channel: string;
+  last_ts: string | null;
+  gap_seconds: number;
+  stale: boolean;
+  checked_at: string;
+}
+
 export interface LatencyBucket {
   label: string;
   count: number;

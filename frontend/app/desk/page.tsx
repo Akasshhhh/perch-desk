@@ -3,6 +3,7 @@ import { apiGet } from "@/lib/backend";
 import type { AppState, Approval, Desk } from "@/lib/contracts";
 import { Empty, ErrorNote, PnL, SidePill, StatusBadge, Stale, Timestamp } from "@/components/bits";
 import { OperatorControls } from "@/components/OperatorControls";
+import { DataHealthLive } from "@/components/DataHealth";
 import { money, price, qty, usdc } from "@/lib/format";
 
 export const dynamic = "force-dynamic";
@@ -22,6 +23,8 @@ export default async function DeskPage() {
       ) : (
         <DeskBody desk={desk.data} />
       )}
+
+      <DataHealthLive />
 
       <section>
         <h2>Pending approvals</h2>

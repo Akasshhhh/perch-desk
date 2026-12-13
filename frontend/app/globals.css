@@ -382,6 +382,15 @@ button:disabled {
   color: var(--muted);
 }
 
+/* --- data health --- */
+
+.health-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.5rem;
+  margin: 0.5rem 0 0.75rem;
+}
+
 /* --- ticket --- */
 
 .ticket,
