@@ -157,28 +157,48 @@ class JudgeVerdict(BaseModel):
     reasons: list[str] = Field(min_length=1)
 
 
+_TRADE_FIELDS = ("side", "notional_usd", "order_type", "leverage",
+                 "stop_loss", "thesis", "invalidation")
+# required in the schema, legitimately null in a market order / a no_trade
+_NULL_PRICE_FIELDS = ("limit_price", "take_profit")
+
+
 class TraderPlan(BaseModel):
-    """The LLM fills only the trade fields; code stamps intent_id/run_id/as_of/symbol."""
+    """The LLM fills only the trade fields; code stamps intent_id/run_id/as_of/symbol.
+
+    Every trade field is **required and nullable** (no `default=None`) so it lands in
+    the JSON Schema `required` list: a strict `json_schema` model (live paid evidence,
+    DeepSeek) then has to emit the key — as a value or an explicit null. With a
+    default the key left `required` and the model simply omitted it, twice, past the
+    repair loop. `action=no_trade` still carries all keys as nulls.
+    """
     action: Literal["order", "no_trade"]
     reason: str | None = None
-    side: Side | None = None
-    notional_usd: Decimal | None = Field(default=None, gt=0)
-    order_type: OrderType | None = None
-    limit_price: Decimal | None = None
-    leverage: Decimal | None = Field(default=None, ge=1, le=20)
-    stop_loss: Decimal | None = None
-    take_profit: Decimal | None = None
+    side: Side | None
+    notional_usd: Decimal | None = Field(gt=0)
+    order_type: OrderType | None
+    limit_price: Decimal | None
+    leverage: Decimal | None = Field(ge=1, le=20)
+    stop_loss: Decimal | None
+    take_profit: Decimal | None
     reduce_only: bool = False
     time_in_force: TimeInForce = TimeInForce.GTC
-    thesis: str | None = None
-    invalidation: str | None = None
+    thesis: str | None
+    invalidation: str | None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fill_null_trade_fields(cls, data):
+        # Required-but-nullable is a schema demand, not a Python one: code that builds
+        # a no_trade plan in-process (the grounding downgrade) may omit the keys.
+        if isinstance(data, dict) and data.get("action") == "no_trade":
+            return {f: data.get(f) for f in _TRADE_FIELDS + _NULL_PRICE_FIELDS} | data
+        return data
 
     @model_validator(mode="after")
     def _order_needs_trade_fields(self) -> "TraderPlan":
         if self.action == "order":
-            missing = [f for f in ("side", "notional_usd", "order_type", "leverage",
-                                    "stop_loss", "thesis", "invalidation")
-                        if getattr(self, f) is None]
+            missing = [f for f in _TRADE_FIELDS if getattr(self, f) is None]
             if missing:
                 raise ValueError(f"action=order but missing: {missing}")
         return self
