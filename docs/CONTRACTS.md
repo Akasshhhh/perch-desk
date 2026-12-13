@@ -186,7 +186,7 @@ their own (default 60 min).
 | `fills` | `unique(network, venue_fill_id)` | `order_id, network, venue_fill_id, price, size, fee_usd, ts` |
 | `positions` | `unique(network, symbol)` | `network, symbol, size, entry_price, mark_price, liquidation_price, unrealized_pnl, funding_paid, updated_at` |
 | `reconciliations` | `id bigserial pk` | `network, started_at, finished_at, diffs jsonb, resolved_by, resolved_at` |
-| `latency_samples` | `id bigserial pk` | `order_id, network, market_data_ts, ack_ts, latency_ms` |
+| `latency_samples` | `id bigserial pk` | `order_id, network, market_data_ts, ack_ts, latency_ms, submit_ts, venue_rtt_ms` |
 
 ### Chat / C6
 
@@ -440,7 +440,7 @@ Auth: one operator session; all writes require it. Agent/chat tokens cannot call
 | POST | `/api/mainnet/lock` | operator-only: expire every open unlock window now |
 | GET | `/api/orders` | orders for the active network (`?state=`, `?limit=`) |
 | GET | `/api/positions` | positions for the active network |
-| GET | `/api/exec/latency` | p50/p95 gate-mark → venue-ack latency |
+| GET | `/api/exec/latency` | p50/p95 for both latency numbers: `p50_ms`/`p95_ms` are the spec metric (gate market-data ts → venue ack), `venue_rtt_p50_ms`/`venue_rtt_p95_ms` the pure venue round trip (submit start → venue ack, null-safe) |
 | POST | `/api/chat` | SSE chat `{message, run_id?}`; events: `token`, `tool`, `confirm_required`, `done` |
 | POST | `/api/chat/confirm` | `{confirm_id, edited_args?}` executes a pending write |
 

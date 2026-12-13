@@ -164,20 +164,33 @@ async def list_positions(request: Request) -> dict:
 
 @router.get("/exec/latency")
 async def latency_percentiles(request: Request, limit: int = 1000) -> dict:
-    """p50/p95 from the last `limit` samples: gate market-data ts -> venue ack."""
+    """p50/p95 for both numbers, over the last `limit` samples.
+
+    `p50_ms`/`p95_ms` are the spec metric (gate market-data ts -> venue ack);
+    `venue_rtt_p50_ms`/`venue_rtt_p95_ms` are the pure venue round trip
+    (submit start -> venue ack), null for rows written before that was measured.
+    """
     rows = await _pool(request).fetch(
-        """SELECT latency_ms FROM latency_samples WHERE network=$1
+        """SELECT latency_ms, venue_rtt_ms FROM latency_samples WHERE network=$1
             ORDER BY id DESC LIMIT $2""", settings.network, max(1, min(limit, 10000)))
     vals = sorted(r["latency_ms"] for r in rows)
+    rtt = sorted(r["venue_rtt_ms"] for r in rows if r["venue_rtt_ms"] is not None)
     if not vals:
-        return {"network": settings.network, "samples": 0, "p50_ms": None, "p95_ms": None}
+        return {"network": settings.network, "samples": 0, "p50_ms": None, "p95_ms": None,
+                "venue_rtt_samples": 0, "venue_rtt_p50_ms": None,
+                "venue_rtt_p95_ms": None}
 
-    def pct(p: float) -> int:
-        idx = min(len(vals) - 1, max(0, int(round(p * (len(vals) - 1)))))
-        return vals[idx]
+    def pct(series: list[int], p: float) -> int | None:
+        if not series:
+            return None
+        idx = min(len(series) - 1, max(0, int(round(p * (len(series) - 1)))))
+        return series[idx]
 
-    return {"network": settings.network, "samples": len(vals), "p50_ms": pct(0.50),
-            "p95_ms": pct(0.95), "max_ms": vals[-1],
+    return {"network": settings.network, "samples": len(vals), "p50_ms": pct(vals, 0.50),
+            "p95_ms": pct(vals, 0.95), "max_ms": vals[-1],
+            "venue_rtt_samples": len(rtt), "venue_rtt_p50_ms": pct(rtt, 0.50),
+            "venue_rtt_p95_ms": pct(rtt, 0.95),
+            "venue_rtt_max_ms": rtt[-1] if rtt else None,
             "checked_at": datetime.now(tz=UTC).isoformat()}
 
 
