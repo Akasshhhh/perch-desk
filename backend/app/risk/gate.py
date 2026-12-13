@@ -43,6 +43,7 @@ class GateContext:
     pos_mark: Decimal | None
     total_exposure: Decimal      # sum |size| * mark over the network's positions
     total_unrealized: Decimal    # sum unrealized_pnl over the network's positions
+    realized_today: Decimal = Decimal(0)   # realised PnL on today's closing fills
     network_unlocked: bool = False   # a non-expired operator unlock row exists
 
 
@@ -70,6 +71,22 @@ async def gather(pool: asyncpg.Pool, symbol: str, network: str,
             """SELECT coalesce(sum(abs(size) * coalesce(mark_price, entry_price)), 0) AS exposure,
                       coalesce(sum(unrealized_pnl), 0) AS pnl
                FROM positions WHERE network=$1""", network)
+        # Realised PnL for the UTC day, from the fills that CLOSE a position
+        # (reduce-only: stops and operator cuts). A closing fill is priced against
+        # the position's entry, and the fee is a cost. Without this a loss taken
+        # earlier today resets to zero once the position is flat, so the daily cap
+        # would let the desk lose the same amount again and again.
+        realized = await conn.fetchval(
+            """SELECT coalesce(sum(
+                        CASE WHEN o.side = 'sell'
+                             THEN (f.price - coalesce(p.entry_price, f.price)) * f.size
+                             ELSE (coalesce(p.entry_price, f.price) - f.price) * f.size END
+                        - f.fee_usd), 0)
+                 FROM fills f
+                 JOIN orders o ON o.id = f.order_id
+                 LEFT JOIN positions p ON p.network = f.network AND p.symbol = o.symbol
+                WHERE f.network = $1 AND o.reduce_only
+                  AND f.ts >= date_trunc('day', now())""", network)
 
     mark = mark_row["mark_price"] if mark_row else candle["close"] if candle else None
     ts = max((r["ts"] for r in (mark_row, candle) if r is not None), default=None)
@@ -79,6 +96,7 @@ async def gather(pool: asyncpg.Pool, symbol: str, network: str,
         pos_size=pos["size"] if pos else Decimal(0),
         pos_mark=pos["mark_price"] if pos else None,
         total_exposure=agg["exposure"], total_unrealized=agg["pnl"],
+        realized_today=realized or Decimal(0),
         network_unlocked=bool(unlocked))
 
 
@@ -150,10 +168,12 @@ def evaluate(intent: OrderIntent, lim: RiskLimits, ctx: GateContext,
                     None if ok else
                     f"leverage: {lev} above max_leverage {lim.max_leverage}"))
 
-    # 8. daily loss cap: unrealized now; C4 adds realized from fills (same sum)
-    loss = -ctx.total_unrealized if ctx.total_unrealized < 0 else Decimal(0)
+    # 8. daily loss cap: realised (today's closing fills) + unrealized now.
+    total = ctx.total_unrealized + ctx.realized_today
+    loss = -total if total < 0 else Decimal(0)
     ok = loss <= lim.max_daily_loss_usd
-    c.append(_check("daily_loss", ok, f"{loss}",
+    c.append(_check("daily_loss", ok,
+                    f"unrealized {ctx.total_unrealized} + realized {ctx.realized_today}",
                     f"<= {lim.max_daily_loss_usd}",
                     None if ok else
                     f"daily_loss: {loss} exceeds max_daily_loss_usd {lim.max_daily_loss_usd}"))

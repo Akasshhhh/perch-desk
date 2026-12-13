@@ -141,6 +141,42 @@ async def test_daily_loss_cap_rejects(pool):
     assert "max_daily_loss_usd" in reason_of(v, "daily_loss")
 
 
+async def test_daily_loss_includes_realized_pnl_from_todays_closing_fills(pool):
+    """A loss taken earlier today must not reset once the position is flat: the
+    realized PnL of today's closing (reduce-only) fills counts against the cap."""
+    await seed_fresh(pool)
+    await seed_position(pool, size="0", pnl="0")          # flat, nothing unrealized
+    order_id = await pool.fetchval(
+        """INSERT INTO orders (intent_id, network, venue, symbol, side, order_type, tif,
+                               size, cloid, state, order_role, reduce_only)
+           VALUES (gen_random_uuid(), $1, 'hyperliquid', 'BTC', 'sell', 'market', 'Ioc',
+                   60, '0xcloseloss', 'filled', 'close', true) RETURNING id""", NET)
+    # sold 60 @ 90 against an entry of 100: realized -600 - 1 fee > the 500 cap
+    await pool.execute(
+        """INSERT INTO fills (order_id, network, venue_fill_id, price, size, fee_usd, ts)
+           VALUES ($1, $2, 'realized-1', 90, 60, 1, now())""", order_id, NET)
+
+    v = await run_gate(pool, mk_intent())
+    assert v.verdict == "reject"
+    check = next(c for c in v.checks if c.name == "daily_loss")
+    assert "realized" in check.observed and "max_daily_loss_usd" in (check.reason or "")
+
+
+async def test_profitable_fills_do_not_raise_the_daily_loss_reading(pool):
+    await seed_fresh(pool)
+    await seed_position(pool, size="0", pnl="0")
+    order_id = await pool.fetchval(
+        """INSERT INTO orders (intent_id, network, venue, symbol, side, order_type, tif,
+                               size, cloid, state, order_role, reduce_only)
+           VALUES (gen_random_uuid(), $1, 'hyperliquid', 'BTC', 'sell', 'market', 'Ioc',
+                   60, '0xcloseprofit', 'filled', 'close', true) RETURNING id""", NET)
+    await pool.execute(
+        """INSERT INTO fills (order_id, network, venue_fill_id, price, size, fee_usd, ts)
+           VALUES ($1, $2, 'realized-2', 110, 60, 1, now())""", order_id, NET)
+    v = await run_gate(pool, mk_intent())
+    assert next(c for c in v.checks if c.name == "daily_loss").ok
+
+
 async def test_price_band_rejects_limit_far_from_mark(pool):
     await seed_fresh(pool)
     v = await run_gate(pool, mk_intent(order_type="limit", limit_price=Decimal("130")))
