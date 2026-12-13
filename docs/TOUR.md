@@ -111,7 +111,8 @@ Every important function in the project, with its purpose. **Each slice appends 
 - `load_limits` — `limits.py:47` — loads the ACTIVE network's limits (`settings.network`) into a **frozen dataclass**: the yaml file is the only source, and frozen means nothing can patch a loaded limit in flight. Mainnet is stricter than testnet on every numeric limit AND carries `locked: true`.
 
 ### Deterministic gate — `app/risk/gate.py` *(zero LLM, zero network)*
-- `evaluate` — `gate.py:82` — all **12 checks**, each producing a `GateCheck` (name, ok, observed, limit, reason): kill switch, network lock, symbol allowlist, order notional (max + $10 venue minimum), per-symbol position cap, total exposure cap, leverage, daily loss, limit/mark price band, data freshness, mandatory stop on open, reduce-only can't increase exposure. Any failure → `reject` with reasons.
+- `evaluate` — `gate.py:82` — all **12 checks**, each producing a `GateCheck` (name, ok, observed, limit, reason): kill switch, network lock, symbol allowlist, order notional (max; the $10 venue minimum only for an order that can ADD exposure — a reduce-only close of a dust remainder is exempt), per-symbol position cap, total exposure cap, leverage, daily loss, limit/mark price band, data freshness, mandatory stop on open, reduce-only can't increase exposure. Any failure → `reject` with reasons.
+- `_reduces_position` — `gate.py` — the close test behind that exemption: reduce-only, side opposite the open position, notional ≤ the position value at the gate mark (+1¢ for the notional's cent rounding). Live: 0.0001 ETH (~$0.15) left by two 50% cuts was refused `order_notional: 0.15 below venue minimum 10` — a close is a safety action, not a new position.
 - `gather` — `gate.py:35` — the checks' inputs read once from the DB: kill_switch row, point-in-time mark (`ts <= as_of`), positions for the active network. Empty `positions` (no execution yet) = zero exposure.
 - `gate` — `gate.py:216` — the only entry point, and the signature takes **no limits argument**: nothing a caller passes can raise a limit. Loads config, gathers, evaluates, persists.
 - `persist_verdict` — `gate.py:193` — verdict + audit entry in ONE transaction, for BOTH pass and reject — no verdict exists unaudited, no order exists ungated.
@@ -156,7 +157,7 @@ Every important function in the project, with its purpose. **Each slice appends 
 
 ### Venue rules — `app/exec/hyperliquid.py` *(pure math separated from the SDK)*
 - `round_price` / `round_size` — 5 significant figures and `6 - szDecimals` decimals; size **floors** (never rounds up risk).
-- `check_min_notional` — called **after** the size floor, on the rounded numbers: a size that floored below $10 is never submitted.
+- `check_min_notional` — called **after** the size floor, on the rounded numbers: a size that floored below $10 is never submitted. The executor skips it for a reduce-only close that reduces the position (the venue accepts sub-minimum reduce-only closes; refusing one strands risk).
 - `parse_order_response` — normalises `resting` / `filled` / `error` replies into one shape.
 - `order_status_by_cloid` — the timeout path: ask the venue about *this* cloid instead of resubmitting. It names `"dex": ""` (default perp DEX) explicitly: SDK 0.24.1 predates the upstream `dex` fix (#253), and without it the venue answers `unknownOid` for live orders. Only the default perp DEX is supported.
 
@@ -171,6 +172,7 @@ Every important function in the project, with its purpose. **Each slice appends 
 - `execute_approved` — `runner.py:112` — the only path to a venue order: claim the approved ticket atomically → load the authoritative intent (operator edit > PM resize) → **re-gate now** → PM-not-reject + run-network match → build the active network's venue → round + min notional → state machine → fill/position → venue-resident stop → latency sample → audit.
 - `_recover` — a submit timeout looks the cloid up on the venue; found → adopt it, not found → `expired`. Never a second order.
 - `_place_stop` — the protective stop is its own row (`order_role='stop'`, own cloid, `parent_order_id`) submitted as a reduce-only trigger order that rests on the venue.
+- `_position_terms` — the reduce-only size ceiling. A close is sized from the POSITION, never `floor(notional / price)`: if the intent covers the whole position at the position's own mark, the size is the position floored to the lot (`close_all`, so a flatten sends 0.0081 and not 0.0080); a partial cut is floored to the position. A close is also exempt from the gated-notional shrink, because its size is already capped at the position.
 - `execute_after_pass` — the auto-mode hook the pipeline calls after a pass; it re-checks the PM decision too.
 - Latency is measured **from the gate's market-data timestamp** (`gate_verdicts.data_ts`) to the venue ack, stored in `latency_samples` (`GET /api/exec/latency` → p50/p95).
 
@@ -197,6 +199,7 @@ Every important function in the project, with its purpose. **Each slice appends 
 3. Kill switch with `--apply` → the resting stop flips to `cancelled`; a re-run's intent is rejected at the gate.
 4. Mainnet locked: `POST /api/network {"network":"mainnet"}` without a password → 401/423; the gate rejects `network_locked` with zero mainnet keys.
 5. Double click approve / two executors: one order row, one `approval_claimed` audit entry, the loser is a `noop`.
+6. Close-all on paper: ask chat `close all my ETH` (fraction: 1) → the card's notional is the whole position and the order size is the position floored to the lot; a dust remainder (< $10) still passes `order_notional` and its cut is submitted, leaving `positions.size = 0`.
 
 ## C5 — Web app (Next.js App Router, `frontend/`)
 

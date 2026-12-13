@@ -206,8 +206,28 @@ Execution invariants:
   kill switch).
 * Market/IOC orders are priced from the **venue's own book** (`Venue.best_price`,
   best ask/bid ± 10 bps, side-aware rounded), never the mainnet mark, so an IOC
-  crosses the target venue. The gated notional remains the ceiling and the price
-  band is still checked.
+  crosses the target venue. For an opening order the gated notional remains the
+  ceiling and the price band is still checked.
+* A **reduce-only close is sized from the position, not from the notional**: when
+  the intent covers the whole position at the position's own mark, the order size
+  is the position floored to the lot (`close_all`), and a partial cut is floored to
+  `abs(position) * fraction`. `floor(notional / price)` is never the size of a
+  close — a notional rounded to cents floors one lot short, and `n x 50%` twice
+  plus that floor is what left 0.0001 ETH of dust live. The gated notional is
+  therefore not the ceiling for a close: the position is, which the gate already
+  exempts from the position/exposure caps because reduce-only cannot add exposure.
+* The **venue minimum notional applies only to an order that can add exposure.**
+  Gate check `order_notional` skips the $10 floor for a reduce-only order that
+  reduces (side opposite the open position, notional ≤ the position value at the
+  gate mark + one cent), and the executor skips its post-floor
+  `check_min_notional` for the same order. The max-notional cap still binds (a
+  $2001 reduce-only close fails), and a reduce-only order that would add exposure
+  is still rejected by `reduce_only_increase`. A dust close is a safety action: the
+  venue accepts it, so the desk must not be the thing that strands it.
+* Chat `cut_position` rounds its notional **up** to the cent (`ROUND_CEILING`) so
+  the executor's arithmetic cannot shave a lot; `fraction: 1` is a close-all and
+  targets the whole floored position. A position above the network's
+  `max_order_notional_usd` still needs more than one cut.
 * `ensure_stop` verifies the stop on the venue's open orders (cloid or oid) before
   reporting it; a local stop the venue does not hold is re-placed. `reconcile`
   reports a filled entry whose stop is absent as `unprotected`.
