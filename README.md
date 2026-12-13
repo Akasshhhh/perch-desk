@@ -84,6 +84,8 @@ carries its network, client order id, gate verdict, and a persisted state histor
 8. **Restart reconciles** orders, positions, and fills; it never overwrites.
 9. **Keys never leave the server.** Trade-only agent signer; master/agent identity is verified fail-closed; testnet and mainnet keys are never loaded together.
 10. **Append-only audit.** A gate verdict and its audit entry commit in the same transaction.
+11. **The browser never holds the operator password.** The web tier checks an HMAC session
+    cookie and adds the operator header server-side; API and DB are bound to localhost.
 
 ---
 
@@ -91,7 +93,7 @@ carries its network, client order id, gate verdict, and a persisted state histor
 
 | Signal | Result |
 | --- | --- |
-| Backend tests | **287 passed** |
+| Backend tests | **288 passed** |
 | Frontend tests | **36 passed** |
 | Chat evals — free `qwen2.5:7b` | **25/25**, p50 ~15.8 s, **$0** |
 | Chat evals — paid `deepseek-v4.1-flash-1017` | **25/25**, p50 ~3.0 s, **$0.0028/run** |
@@ -100,6 +102,8 @@ carries its network, client order id, gate verdict, and a persisted state histor
 | Negative checks | ~30 refusal cases (limits, network, keys, kill, cloid replay, future `as_of`) |
 | Paid full run | 15 agent stages, intent + gate pass, **~96 s**, **$0.0057** |
 | Testnet fees | ~**$0.33** across validation |
+| Paid run cost | ~**$0.003–0.006** per run; total LLM spend **under $0.10** |
+| Eval cost (paid tier) | **$0.0028** per 25-case suite |
 | Order latency (controlled, testnet) | spec p50 **7.8s** / p95 **9.2s**; venue RTT p50 **4.4s** / p95 **4.7s** (20/20 flat) |
 
 Order latency is gate-mark → venue ack; the testnet matrix measured p50 **~4.8 s** including
@@ -111,7 +115,7 @@ Testnet evidence (public master account and venue order ids) is in
 
 ---
 
-## Quickstart
+## Quickstart (under 10 minutes)
 
 ### Docker (paper + free model, no venue keys)
 
@@ -122,6 +126,7 @@ docker compose up --build
 make demo-data          # 30d candles/funding + news + data health
 ```
 
+Paper mode is the default (`NETWORK=paper`) and needs **no venue keys and no paid key**.
 Open <http://localhost:3000>, sign in with `change-me` (demo credential; change it), and
 start a run. `db` and `api` are published on **127.0.0.1 only**; the web tier proxies every
 call server-side.
@@ -291,6 +296,18 @@ No mainnet order was placed. Full log and corrections: [docs/TEST-REPORT-2026-12
 
 ---
 
+## Deliverables checklist
+
+| Assignment deliverable | Status |
+| --- | --- |
+| Repo started empty, real commit history | ✅ 180 commits, conventional prefixes, no squashes |
+| `README.md` setup <10 min, `.env.example`, model/network switching, paper/tests/evals | ✅ this file |
+| `DECISIONS.md` (architecture, departures, trade-offs, chop score, cuts, mainnet checklist) | ✅ [DECISIONS.md](DECISIONS.md) |
+| Demo video 5–8 min | ⏳ **pending** — see the last section |
+| Results: eval pass rate, run latency, cost/run, order p50/p95, total spend | ✅ [docs/RESULTS.md](docs/RESULTS.md) |
+| Testnet evidence: public address + order ids | ✅ public master address + ids below; video ids will be added after recording |
+| Stretch goals | none — deliberately zero until the six core areas were done |
+
 ## Status and roadmap
 
 **Shipped:** all six capability areas above; live testnet round trip and stress matrices; target-network marks and fill-side stop re-anchoring;
@@ -334,3 +351,13 @@ log, each with the regression test that now guards it.
 
 Research software. Testnet and paper only. No warranty; do not point this at real funds
 without an independent security review, key management, and the roadmap above.
+
+---
+
+## Demo video
+
+**Status: pending.** The 5–8 minute recording will be added here (and the testnet ids
+will be replaced with the ids from that run). Planned beats: testnet analysis → fill,
+one approval, one gate rejection, kill switch, chat read + confirm card, restart
+reconcile, free/paid switch, mainnet lock. The production script is kept locally until
+recording.
