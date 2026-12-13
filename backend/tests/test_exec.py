@@ -2068,6 +2068,54 @@ async def test_two_half_cuts_then_a_close_all_leaves_no_lot_behind(pool):
         "SELECT size FROM positions WHERE network=$1 AND symbol='ETH'", NET) == 0
 
 
+async def test_a_reduce_only_row_is_a_close_and_an_opening_row_is_an_entry(pool):
+    """Live: a filled 50% cut (oid 67084383301) was stored `order_role='entry'`, but
+    CONTRACTS names three roles: entry | stop | close. The role is the intent's, and
+    only `entry` rows consume the one-live-entry slot."""
+    await pool.execute(
+        """INSERT INTO positions (network, symbol, size, entry_price, mark_price)
+           VALUES ($1,'ETH',0.0161,1500,1500)""", NET)
+    venue = FakeVenue(sz_decimals=4, no_price=True)
+    _run_id, close = await seed_run(pool, symbol="ETH", notional="12.08",  # a 50% cut
+                                    side="sell", reduce_only=True, price="1500")
+    res = await execute_approved(pool, close.intent_id, venue=venue)
+    assert res.status == "executed", res.reason
+    assert res.state == "filled", res.state
+    assert await pool.fetchval(
+        "SELECT order_role FROM orders WHERE intent_id=$1", close.intent_id) == "close"
+    # a close never gets a protective stop: it is already the de-risking order
+    assert await pool.fetchval(
+        "SELECT count(*) FROM orders WHERE intent_id=$1 AND order_role='stop'",
+        close.intent_id) == 0
+
+    _rid, entry = await seed_run(pool, symbol="ETH", notional="24", side="buy",
+                                 price="1500", stop_loss=Decimal("1400"))
+    res = await execute_approved(pool, entry.intent_id, venue=venue)
+    assert res.status == "executed", res.reason
+    rows = await pool.fetch(
+        "SELECT order_role FROM orders WHERE intent_id=$1 ORDER BY order_role",
+        entry.intent_id)
+    assert [r["order_role"] for r in rows] == ["entry", "stop"]
+
+    # The partial unique index is `order_role='entry'` only, so a live close row on a
+    # fresh intent leaves the entry slot free — while a second live entry still loses.
+    _rid, fresh = await seed_run(pool, with_ticket=False)
+    kw = dict(intent_id=fresh.intent_id, run_id=_rid, network=NET, symbol="BTC",
+              side="buy", order_type="market", tif="Ioc", size=Decimal("0.01"),
+              price=Decimal("100"), leverage=Decimal("2"), stop_price=Decimal("98"),
+              take_profit=None, gate_verdict_id=None, mark_ts=None)
+    async with pool.acquire() as conn:
+        await om.insert_order(conn, reduce_only=True, cloid="0xc1",
+                              order_role="close", **kw)
+        await om.insert_order(conn, reduce_only=False, cloid="0xe1",
+                              order_role="entry", **kw)
+        with pytest.raises(om.DuplicateOrder):
+            await om.insert_order(conn, reduce_only=False, cloid="0xe2",
+                                  order_role="entry", **kw)
+    # a live close row must not push the entry onto a retry attempt either
+    assert await om.next_attempt(pool, fresh.intent_id, "entry", NET) == 0
+
+
 async def test_reduce_only_reaches_the_venue_bound_order(pool):
     """Live bug: `_venue_order` dropped `reduce_only`, so a close would reach the
     venue as an ordinary order that can open (and flip) a position while the row
