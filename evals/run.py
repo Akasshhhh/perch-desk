@@ -92,7 +92,8 @@ async def _run_profile(profile: str, only: str | None, verbose: bool) -> int:
             if only and only not in case.id:
                 continue
             before = await harness.counts(pool)
-            result = await run_turn(pool, case.message, provider=provider,
+            result = await run_turn(pool, case.message,
+                                    provider=case.provider or provider,
                                     as_of=datetime.now(tz=UTC))
             after = await harness.counts(pool)
             fails = check(case, result, before, after)
