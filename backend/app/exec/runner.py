@@ -298,9 +298,13 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
     except RoundError as e:
         return await _stop(reason=str(e))
 
+    # The row's role IS the intent's: a reduce-only order is a close, everything else
+    # an opening entry. It gates three things at once — the cloid seed, which attempt
+    # is reused, and the one-live-entry index (entry only) — so derive it once here.
+    role = "close" if intent.reduce_only else "entry"
     # A retry only gets a NEW attempt (and cloid) once the previous one is terminal.
-    attempt = await om.next_attempt(pool, intent_id, "entry", network)
-    cloid = om.derive_cloid(intent_id, "entry", attempt)
+    attempt = await om.next_attempt(pool, intent_id, role, network)
+    cloid = om.derive_cloid(intent_id, role, attempt)
     # The venue must see the SAME reduce-only flag the row records, otherwise a close
     # reaches the venue as an ordinary order that can open (and flip) a position.
     vorder = _venue_order(intent, size, cloid, px, tif=tif,
@@ -317,7 +321,7 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
                 leverage=intent.leverage, stop_price=intent.stop_loss,
                 take_profit=intent.take_profit, reduce_only=intent.reduce_only,
                 cloid=cloid, gate_verdict_id=verdict.verdict_id, mark_ts=mark_ts,
-                order_role="entry", attempt=attempt)
+                order_role=role, attempt=attempt)
         except om.DuplicateOrder as e:
             return ExecResult(status="noop", reason=str(e))
     logs.bind(order_id=order_id)
