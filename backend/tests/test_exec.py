@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
 
 from app.agents.persist import insert_agent_output, insert_decision, insert_run
@@ -813,10 +814,17 @@ async def test_paper_e2e_event_chain_fill_position_latency(pool):
                               NET)
     assert Decimal(pos["size"]) == Decimal("4.99500")
 
-    lat = await pool.fetchrow("SELECT market_data_ts, ack_ts, latency_ms "
-                              "FROM latency_samples WHERE order_id=$1", res.order_id)
+    lat = await pool.fetchrow("SELECT market_data_ts, ack_ts, latency_ms, submit_ts, "
+                              "venue_rtt_ms FROM latency_samples WHERE order_id=$1",
+                              res.order_id)
     assert lat is not None and lat["latency_ms"] >= 0
     assert lat["ack_ts"] >= lat["market_data_ts"]
+    # Both numbers end at the same local ack clock; the RTT starts at submit and the
+    # spec metric starts at the gate's mark, which predates submit — so latency >= rtt.
+    assert lat["submit_ts"] is not None and lat["submit_ts"] <= lat["ack_ts"]
+    assert lat["venue_rtt_ms"] is not None and lat["venue_rtt_ms"] >= 0
+    assert lat["submit_ts"] >= lat["market_data_ts"]
+    assert lat["latency_ms"] >= lat["venue_rtt_ms"]
     assert await pool.fetchval("SELECT latency_ms FROM orders WHERE id=$1",
                                res.order_id) == lat["latency_ms"]
     # the order references the verdict that authorised it
@@ -1238,6 +1246,32 @@ def test_exec_router_has_no_chat_or_agent_route():
     paths = {r.path for r in router.routes}
     assert paths == {"/api/network", "/api/mainnet/unlock", "/api/mainnet/lock",
                      "/api/orders", "/api/positions", "/api/exec/latency"}
+
+
+async def test_latency_endpoint_reports_the_spec_metric_and_the_venue_rtt(pool):
+    """Two percentiles from one sample set; a pre-migration row (no submit_ts, no
+    venue_rtt_ms) neither breaks the response nor pollutes the RTT percentiles."""
+    from app import api as api_mod
+
+    _run_id, intent = await seed_run(pool, notional="500")
+    res = await execute_approved(pool, intent.intent_id)
+    await pool.execute(
+        """INSERT INTO latency_samples (order_id, network, market_data_ts, ack_ts,
+                                        latency_ms)
+           VALUES ($1,$2, now() - interval '2 minutes', now() - interval '1 minute',
+                   61000)""", res.order_id, NET)
+
+    api_mod.app.state.pool = pool
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api_mod.app),
+                                 base_url="http://test") as c:
+        body = (await c.get("/api/exec/latency")).json()
+
+    assert body["samples"] == 2 and body["p50_ms"] is not None
+    assert body["p95_ms"] == 61000                        # unchanged spec metric
+    assert body["venue_rtt_samples"] == 1                 # the old row has no RTT
+    assert body["venue_rtt_p50_ms"] is not None
+    assert body["venue_rtt_p95_ms"] is not None
+    assert 0 <= body["venue_rtt_p50_ms"] <= body["venue_rtt_p95_ms"] <= body["p95_ms"]
 
 
 async def test_executor_refuses_an_intent_it_cannot_find(pool):
