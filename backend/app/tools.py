@@ -5,11 +5,19 @@ and filters `ts <= as_of`; news filters `published_at <= as_of`. No row stamped
 after `as_of` can ever be returned. Money/size serialize as strings, per CONTRACTS.
 """
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import asyncpg
 
 from app.config import settings
+
+_INTERVAL_SECONDS = {"m": 60, "h": 3600, "d": 86400}
+
+
+def _interval_seconds(interval: str) -> int:
+    """`15m` / `1h` / `1d` -> seconds. A source of truth, not a guess: the candle
+    bucket length decides whether the bucket has closed by `as_of`."""
+    return int(interval[:-1] or 1) * _INTERVAL_SECONDS[interval[-1]]
 
 
 def _dec(v: object) -> str | None:
@@ -18,11 +26,15 @@ def _dec(v: object) -> str | None:
 
 async def candles(pool: asyncpg.Pool, symbol: str, *, as_of: datetime,
                   interval: str = "1h", limit: int = 720) -> list[dict]:
+    """Closed buckets only: a candle whose interval has not ended by `as_of` is
+    still being mutated by the live feed, so it is not a point-in-time row.
+    `ts + interval <= as_of` (computed as a cutoff) is the filter."""
+    cutoff = as_of - timedelta(seconds=_interval_seconds(interval))
     rows = await pool.fetch(
         """SELECT symbol, interval, ts, open, high, low, close, volume FROM candles
            WHERE venue=$1 AND symbol=$2 AND interval=$3 AND ts<=$4
            ORDER BY ts DESC LIMIT $5""",
-        settings.venue, symbol, interval, as_of, limit)
+        settings.venue, symbol, interval, cutoff, limit)
     return [
         {"symbol": r["symbol"], "interval": r["interval"], "ts": r["ts"].isoformat(),
          "open": _dec(r["open"]), "high": _dec(r["high"]), "low": _dec(r["low"]),

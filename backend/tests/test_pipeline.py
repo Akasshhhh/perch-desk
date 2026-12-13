@@ -136,11 +136,12 @@ async def test_score_due_fills_decision_and_feeds_pm_memory(pool):
     as_of = datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
     run_id = await insert_run(pool, as_of=as_of, symbol="BTC", network="paper",
                               model_profile="free")
-    # entry candle at as_of (close 100), exit candle 24h later (close 110)
+    # Scoring reads CLOSED buckets only (as_of excludes the bucket it starts): the
+    # last closed close at as_of is the as_of-1h one, the exit at as_of+23h.
     await store.insert_candles(pool, [
-        (V, "BTC", "1h", as_of - timedelta(hours=1), "99", "101", "99", "99", "10"),
-        (V, "BTC", "1h", as_of, "100", "101", "99", "100", "10"),
-        (V, "BTC", "1h", as_of + timedelta(hours=24), "110", "111", "109", "110", "10"),
+        (V, "BTC", "1h", as_of - timedelta(hours=2), "99", "101", "99", "99", "10"),
+        (V, "BTC", "1h", as_of - timedelta(hours=1), "100", "101", "99", "100", "10"),
+        (V, "BTC", "1h", as_of + timedelta(hours=23), "110", "111", "109", "110", "10"),
     ])
     # 24 hourly funding payments inside the holding window
     await store.insert_funding(pool, [

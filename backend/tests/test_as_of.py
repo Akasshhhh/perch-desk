@@ -29,8 +29,9 @@ async def test_market_reads_as_of(pool):
     await store.insert_funding(pool, [(settings.venue, "BTC", T0, "0.00001", None),
                                       (settings.venue, "BTC", T2, "0.00002", None)])
 
+    # as_of T1: the T0 bucket closed AT T1 (returned); the T1 bucket is still open
     rows = await tools.candles(pool, "BTC", as_of=T1)
-    assert [r["ts"] for r in rows] == [T0.isoformat(), T1.isoformat()]
+    assert [r["ts"] for r in rows] == [T0.isoformat()]
     assert all(r["ts"] <= T1.isoformat() for r in rows), "a row stamped after as_of leaked"
 
     f = await tools.funding(pool, "BTC", as_of=T1)
@@ -38,6 +39,21 @@ async def test_market_reads_as_of(pool):
 
     empty = await tools.candles(pool, "BTC", as_of=T0 - timedelta(seconds=1))
     assert empty == []
+
+
+async def test_candles_exclude_the_in_progress_bucket(pool):
+    """A live feed mutates the forming bucket after a historical `as_of`: it is not
+    a point-in-time row. `ts + interval > as_of` is excluded, not returned."""
+    def candle(ts, close):
+        return (settings.venue, "BTC", "1h", ts, "1", "2", "0.5", close, "10")
+    await store.insert_candles(pool, [candle(T0, "100"), candle(T1, "110")])
+
+    mid = T1 + timedelta(minutes=30)                 # T1's hour is still forming
+    assert [r["ts"] for r in await tools.candles(pool, "BTC", as_of=mid)] == \
+        [T0.isoformat()]
+    closed = T1 + timedelta(hours=1)                 # T1's hour has closed
+    assert [r["ts"] for r in await tools.candles(pool, "BTC", as_of=closed)] == \
+        [T0.isoformat(), T1.isoformat()]
 
 
 async def test_news_reads_as_of_published_at(pool):
