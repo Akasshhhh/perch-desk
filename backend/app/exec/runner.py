@@ -46,6 +46,7 @@ from app.exec.hyperliquid import RoundError, check_min_notional, parse_order_sta
 from app.exec.hyperliquid import round_price as _rp
 from app.exec.hyperliquid import round_price_side as _rps
 from app.exec.hyperliquid import round_size as _rs
+from app.exec.hyperliquid import venue_tick as _vt
 from app.exec.reconcile import _dec, venue_open_keys  # numeric normaliser, open-order keys
 from app.exec.venue import SubmitTimeout, Venue, VenueAck, VenueError, VenueOrder, build_venue
 from app.risk import approvals
@@ -53,6 +54,7 @@ from app.risk.audit import audit
 from app.risk.gate import gate
 from app.risk.kill import is_engaged
 from app.risk.limits import load_limits
+from app.risk.stops import stop_is_wrong_side
 from app.risk.unlock import is_unlocked
 
 log = logging.getLogger("exec")
@@ -359,11 +361,17 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
                            network, run_id, intent_id, mark_ts, ref, px)
 
     # Protective stop: sized to what filled, resting on the venue as a reduce-only
-    # trigger order; a rest that never fills records a pending stop instead.
+    # trigger order; a rest that never fills records a pending stop instead. The stop
+    # is re-anchored to the actual fill when the intent's price would fire on arrival.
     if (not intent.reduce_only and intent.stop_loss
             and result.state in ("acknowledged", "partially_filled", "filled")):
         stop = await _sync_stop(pool, venue, order_id, network=network, run_id=run_id)
-        result.stop_order_id = stop.order_id if stop is not None else None
+        if stop is not None:
+            if stop.reanchored:
+                log.warning("protective stop re-anchored to the fill: %s", stop.reason)
+            if stop.flattened:
+                log.warning("position closed reduce-only, no stop to re-anchor from")
+            result.stop_order_id = None if stop.flattened else stop.order_id
     return result
 
 
@@ -751,6 +759,11 @@ class StopOutcome:
     written. `created` is True when this call inserted a new stop attempt row (a new
     cloid); False when an already-live stop was reused as-is. `ack` is the venue's
     reply for the submit this call made, and None when it made none.
+
+    `reanchored` — the intent's stop sat on the wrong side of the actual fill (or
+    outside the network's band) and was moved to the fill-side boundary before it
+    could fire on placement. `flattened` — no reference price existed to re-anchor
+    from, so the filled size was closed reduce-only instead of left naked.
     """
 
     order_id: UUID | None
@@ -760,6 +773,54 @@ class StopOutcome:
     trigger_price: Decimal | None = None
     ack: VenueAck | None = None
     flat: bool = False      # the position is already flat: no stop belongs here
+    reanchored: bool = False
+    flattened: bool = False
+    reason: str | None = None
+
+
+def reanchor_stop(*, side: str, intent_stop: Decimal, reference: Decimal | None,
+                  fill: Decimal, sz_decimals: int,
+                  band_pct: float) -> tuple[Decimal | None, str | None]:
+    """(stop to place, why it moved) — the intent's stop, made safe for the FILL.
+
+    A stop derived from a mark the target book never traded (mainnet 48155 -> 1%
+    stop 47673 while testnet filled at 47400) is a sell stop ABOVE the fill: it fires
+    the instant it rests and exits at a loss the thesis never chose. So the stop is
+    re-anchored to the fill-side boundary using the intent's OWN relative stop
+    distance (stop vs the price the trader grounded it on), at least one tick, and
+    kept inside the network's band. `None` means no reference existed to measure the
+    distance from — the caller must not leave the position naked.
+    """
+    tick = _vt(fill, sz_decimals)
+    dist = abs(intent_stop - reference) if reference is not None else None
+    if not stop_is_wrong_side(side, intent_stop, fill):
+        dev = abs(intent_stop - fill) / fill * 100
+        if dev <= Decimal(str(band_pct)):
+            return intent_stop, None
+        cap = fill * Decimal(str(band_pct)) / 100
+        d = min(max(dist if dist is not None else abs(intent_stop - fill), tick), cap)
+        new = fill - d if side == "buy" else fill + d
+        return new, (f"stop {intent_stop} is {dev:.4f}% from the fill, outside the "
+                     f"{band_pct}% band")
+    if dist is None:
+        return None, (f"stop {intent_stop} is on the wrong side of the fill {fill} "
+                      f"and has no reference price to re-anchor from")
+    d = max(dist, tick)
+    return (fill - d if side == "buy" else fill + d), \
+        f"stop {intent_stop} is on the wrong side of the fill {fill}"
+
+
+async def _stop_reference(pool: asyncpg.Pool, parent) -> Decimal | None:
+    """The price the intent's stop distance is measured from: the gate mark this
+    entry was priced at (the data the trader actually saw), else its sent price."""
+    if parent["gate_verdict_id"] is not None:
+        mark = await pool.fetchval("SELECT mark_price FROM gate_verdicts WHERE id=$1",
+                                   parent["gate_verdict_id"])
+        if mark is not None:
+            return Decimal(mark)
+    if parent["price"] is not None:
+        return Decimal(parent["price"])
+    return None
 
 
 async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
@@ -780,7 +841,7 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
     """
     parent = await pool.fetchrow(
         """SELECT id, run_id, intent_id, network, symbol, side, stop_price, reduce_only,
-                  filled_size
+                  filled_size, price, avg_fill_price, gate_verdict_id
              FROM orders WHERE id=$1""", parent_id)
     if parent is None or parent["reduce_only"] or not parent["stop_price"]:
         return None
@@ -796,11 +857,39 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
             json.dumps({"stop_price": str(stop_px), "note": "placed on the first fill"}))
         return StopOutcome(order_id=None, size=filled, trigger_price=stop_px)
 
+    # The stop MUST sit on the correct side of what actually filled, inside the
+    # network's band. Re-checked on every sync (entry, ingest, ensure_stop): the
+    # intent's stop came from a mark, and a mark the target book never traded puts a
+    # sell stop above the fill, which fires on arrival. The intent's own relative
+    # stop distance is re-applied from the fill; a naked position is never an outcome.
+    stop_side = "sell" if parent["side"] == "buy" else "buy"
+    sz_dec = await venue.sz_decimals(parent["symbol"])
+    fill_px = Decimal(parent["avg_fill_price"] or parent["price"] or 0)
+    reanchored, reanchor_reason = False, None
+    if fill_px > 0:
+        band = load_limits(network).price_band_pct
+        effective, reanchor_reason = reanchor_stop(
+            side=parent["side"], intent_stop=stop_px,
+            reference=await _stop_reference(pool, parent), fill=fill_px,
+            sz_decimals=sz_dec, band_pct=band)
+        if effective is None:
+            return await _flatten_unprotected(pool, venue, parent, filled, network,
+                                              run_id, actor, reanchor_reason)
+        reanchored = effective != stop_px
+        stop_px = effective
+
     live = await pool.fetchrow(
         """SELECT id, cloid, size, price, state FROM orders
             WHERE parent_order_id=$1 AND order_role='stop'
               AND state <> ALL($2::text[]) ORDER BY created_at DESC LIMIT 1""",
         parent_id, sorted(om.TERMINAL))
+    stop_px_rounded = _rps(stop_px, sz_dec, side=stop_side)
+    if fill_px > 0 and stop_is_wrong_side(parent["side"], stop_px_rounded, fill_px):
+        # Rounding must never carry a stop across the fill; one tick deeper if it did.
+        bump = _vt(fill_px, sz_dec)
+        stop_px_rounded = _rps(
+            stop_px_rounded - bump if stop_side == "buy" else stop_px_rounded + bump,
+            sz_dec, side=stop_side)
 
     # A stop protects a POSITION. A filled entry whose position is already flat — a
     # deferred fill ingested after the desk closed/flattened — must not rest a
@@ -835,17 +924,18 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
                            (live["state"] if live is not None else None),
                            size=Decimal(0), trigger_price=stop_px, flat=True)
 
-    if live is not None and Decimal(live["size"]) == filled:
+    if (live is not None and Decimal(live["size"]) == filled
+            and live["price"] is not None
+            and Decimal(live["price"]) == stop_px_rounded):
         return StopOutcome(order_id=live["id"], state=live["state"],
                            size=Decimal(live["size"]),
-                           trigger_price=Decimal(live["price"])
-                           if live["price"] is not None else None)
+                           trigger_price=Decimal(live["price"]))
     if live is not None:
-        # The position grew: cancel the resting stop, then terminal-ise its row.
-        # A `False` from the venue is a FAILED cancel, exactly like an exception: the
-        # old stop is still live on the venue, so keeping the row live is the only
-        # honest state. Terminalising it anyway would hide a live order behind a
-        # `cancelled` row and place a SECOND stop next to it.
+        # The position grew, or the stop had to move: cancel the resting stop, then
+        # terminal-ise its row. A `False` from the venue is a FAILED cancel, exactly
+        # like an exception: the old stop is still live on the venue, so keeping the
+        # row live is the only honest state. Terminalising it anyway would hide a
+        # live order behind a `cancelled` row and place a SECOND stop next to it.
         cancel_error = None
         try:
             cancelled = await venue.cancel(live["cloid"], parent["symbol"])
@@ -866,11 +956,11 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
                                size=Decimal(live["size"]),
                                trigger_price=Decimal(live["price"])
                                if live["price"] is not None else None)
-        await om.transition(pool, live["id"], "cancelled", reason="stop_resize",
-                            payload={"new_size": str(filled)})
+        await om.transition(pool, live["id"], "cancelled",
+                            reason="stop_reanchor" if reanchored else "stop_resize",
+                            payload={"new_size": str(filled),
+                                     "new_stop": str(stop_px_rounded)})
 
-    stop_side = "sell" if parent["side"] == "buy" else "buy"
-    sz_dec = await venue.sz_decimals(parent["symbol"])
     attempt = await om.next_attempt(pool, parent["intent_id"], "stop", network)
     cloid = om.derive_cloid(parent["intent_id"], "stop", attempt)
     # The venue's price rules are applied ONCE, here: the rounded value is both the
@@ -878,7 +968,6 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
     # as `triggerPx` (47235.02, BTC allows one decimal) and the venue rejected the
     # stop, leaving the position unmanaged behind a `rejected` row. Side-aware: a
     # long's sell stop ceils, so the exit fires no later than the intent asked.
-    stop_px_rounded = _rps(stop_px, sz_dec, side=stop_side)
     async with pool.acquire() as conn:
         try:
             stop_id = await om.insert_order(
@@ -910,6 +999,20 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
                                      "reason": "duplicate stop cloid; another path won"})
             return StopOutcome(order_id=None, size=filled,
                                trigger_price=stop_px_rounded)
+    if reanchored:
+        parent_state = await pool.fetchval("SELECT state FROM orders WHERE id=$1",
+                                           parent_id)
+        detail = {"parent_order_id": str(parent_id),
+                  "intent_stop": str(parent["stop_price"]), "fill": str(fill_px),
+                  "placed_stop": str(stop_px_rounded), "reason": reanchor_reason,
+                  "stop_order_id": str(stop_id)}
+        await pool.execute(
+            """INSERT INTO order_events (order_id, from_state, to_state, reason, payload)
+               VALUES ($1,$2,$2,'stop_reanchored',$3)""",
+            parent_id, parent_state, json.dumps(detail))
+        async with pool.acquire() as conn:
+            await audit(conn, actor=actor, actor_type="system", action="stop_reanchored",
+                        network=network, run_id=run_id, order_id=stop_id, payload=detail)
     await om.transition(pool, stop_id, "checked", reason="stop_attach",
                         payload={"size": str(filled)})
     await om.transition(pool, stop_id, "submitted", reason="stop_submit")
@@ -948,7 +1051,8 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
                                      "trigger": str(stop_px_rounded),
                                      "reject_reason": ack.reject_reason}})
         return StopOutcome(order_id=stop_id, created=True, state="rejected",
-                           size=filled, trigger_price=stop_px_rounded, ack=ack)
+                           size=filled, trigger_price=stop_px_rounded, ack=ack,
+                           reanchored=reanchored)
     to_state, state_reason = om.next_state_for_ack(ack, tif="Gtc", size=filled)
     # A stop that FILLS on submission (a trigger the market had already crossed) is a
     # real reduce-only exit: the fill row and the position movement land in the same
@@ -973,7 +1077,98 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
                                  "stop": str(stop_px_rounded), "cloid": cloid,
                                  "state": to_state, "size": str(filled)}})
     return StopOutcome(order_id=stop_id, created=True, state=to_state, size=filled,
-                       trigger_price=stop_px_rounded, ack=ack)
+                       trigger_price=stop_px_rounded, ack=ack, reanchored=reanchored,
+                       reason=reanchor_reason)
+
+
+async def _flatten_unprotected(pool: asyncpg.Pool, venue: Venue, parent, filled: Decimal,
+                               network: str, run_id: UUID | None, actor: str,
+                               reason: str | None) -> StopOutcome:
+    """No reference price to re-anchor from: close the fill reduce-only instead.
+
+    Leaving a position naked is not an acceptable outcome of a stop-safety check, so
+    the filled slice (never more than the venue position) goes out as a reduce-only
+    IOC at the venue's book. If even that cannot be sent, the refusal is audited
+    loudly and `reconcile` keeps reporting the filled entry as `unprotected`.
+    """
+    pos = await pool.fetchval(
+        "SELECT coalesce(size, 0) FROM positions WHERE network=$1 AND symbol=$2",
+        network, parent["symbol"])
+    size = min(filled, abs(Decimal(pos or 0)))
+    side = "sell" if parent["side"] == "buy" else "buy"
+    sz_dec = await venue.sz_decimals(parent["symbol"])
+    size = _rs(size, sz_dec)
+    best = None
+    try:
+        best = await venue.best_price(parent["symbol"], side)
+    except Exception:  # noqa: BLE001 — the entry price is the fallback price
+        log.exception("book lookup failed while flattening %s", parent["symbol"])
+    px = _rps(Decimal(best), sz_dec, side=side) if best else (
+        _rp(Decimal(parent["price"]), sz_dec) if parent["price"] is not None else None)
+    detail = {"parent_order_id": str(parent["id"]), "symbol": parent["symbol"],
+              "filled": str(filled), "flatten_size": str(size), "reason": reason}
+    if size <= 0 or px is None or px <= 0:
+        async with pool.acquire() as conn:
+            await audit(conn, actor=actor, actor_type="system",
+                        action="stop_reanchor_flatten_failed", network=network,
+                        run_id=run_id, order_id=parent["id"],
+                        payload={**detail, "why": "no size or no price to close at"})
+        return StopOutcome(order_id=None, size=Decimal(0), flattened=True, reason=reason)
+
+    attempt = await om.next_attempt(pool, parent["intent_id"], "close", network)
+    cloid = om.derive_cloid(parent["intent_id"], "close", attempt)
+    async with pool.acquire() as conn:
+        order_id = await om.insert_order(
+            conn, intent_id=parent["intent_id"], run_id=run_id, network=network,
+            symbol=parent["symbol"], side=side, order_type="market", tif="Ioc",
+            size=size, price=px, leverage=None, stop_price=None, take_profit=None,
+            reduce_only=True, cloid=cloid, gate_verdict_id=None, mark_ts=None,
+            order_role="close", parent_order_id=parent["id"], attempt=attempt)
+    await om.transition(pool, order_id, "checked", reason="stop_flatten_unprotected",
+                        payload={"size": str(size)})
+    await om.transition(pool, order_id, "submitted", reason="stop_flatten_unprotected")
+    try:
+        ack = await venue.submit(VenueOrder(
+            network=network, symbol=parent["symbol"], side=side, size=size, price=px,
+            order_type="market", tif="Ioc", reduce_only=True, cloid=cloid))
+    except Exception as e:  # noqa: BLE001 — a failed flatten must be recorded
+        await om.transition(pool, order_id, "expired", reason="flatten_submit_timeout",
+                            payload={"error": type(e).__name__})
+        async with pool.acquire() as conn:
+            await audit(conn, actor=actor, actor_type="system",
+                        action="stop_reanchor_flatten_failed", network=network,
+                        run_id=run_id, order_id=order_id,
+                        payload={**detail, "error": type(e).__name__})
+        return StopOutcome(order_id=order_id, state="expired", size=size,
+                           flattened=True, reason=reason)
+    if not ack.accepted:
+        await om.transition(pool, order_id, "rejected", reason="flatten_venue_reject",
+                            payload={"reject_reason": ack.reject_reason},
+                            sets={"reject_reason": ack.reject_reason})
+        async with pool.acquire() as conn:
+            await audit(conn, actor=actor, actor_type="system",
+                        action="stop_reanchor_flatten_failed", network=network,
+                        run_id=run_id, order_id=order_id,
+                        payload={**detail, "reject_reason": ack.reject_reason})
+        return StopOutcome(order_id=order_id, state="rejected", size=size,
+                           flattened=True, reason=reason)
+    to_state, state_reason = om.next_state_for_ack(ack, tif="Ioc", size=size)
+    fill = None
+    if ack.filled_size and Decimal(ack.filled_size) > 0:
+        fill = {"network": network, "symbol": parent["symbol"], "side": side,
+                "price": Decimal(ack.avg_price) if ack.avg_price is not None else px,
+                "size": Decimal(ack.filled_size), "fee_usd": Decimal(ack.fee_usd or 0),
+                "venue_fill_id": ack.venue_fill_id or f"{cloid}:0"}
+    await om.transition(
+        pool, order_id, to_state, reason=state_reason or "stop_flatten_unprotected",
+        payload={"venue_oid": ack.venue_oid}, sets={"venue_oid": ack.venue_oid},
+        fill=fill,
+        audit_entry={"actor": actor, "actor_type": "system",
+                     "action": "stop_reanchor_flatten", "network": network,
+                     "run_id": run_id, "order_id": order_id,
+                     "payload": {**detail, "state": to_state, "cloid": cloid}})
+    return StopOutcome(order_id=order_id, created=True, state=to_state, size=size,
+                       flattened=True, reason=reason)
 
 
 async def ensure_stop(pool: asyncpg.Pool, order_id: UUID, *, venue: Venue,
@@ -1017,8 +1212,14 @@ async def ensure_stop(pool: asyncpg.Pool, order_id: UUID, *, venue: Venue,
     if stop is not None and stop.flat:
         raise ExecRefused(f"the {row['symbol']} position is flat: no stop belongs here "
                           f"(any live stop was cancelled)")
+    if stop is not None and stop.flattened:
+        raise ExecRefused(f"no reference price to re-anchor the stop from; the "
+                          f"{row['symbol']} position was closed reduce-only instead "
+                          f"({stop.reason})")
     if stop is None or stop.order_id is None:
-        raise ExecRefused(f"no stop was placed for {order_id} (nothing filled)")
+        raise ExecRefused(f"no stop was placed for {order_id} "
+                          f"({stop.reason if stop is not None and stop.reason
+                             else 'nothing filled'})")
 
     # A non-terminal local stop row is only a CLAIM about the venue. A stop the
     # venue no longer holds protects nothing, so it is cancelled locally and a real
@@ -1060,6 +1261,7 @@ async def ensure_stop(pool: asyncpg.Pool, order_id: UUID, *, venue: Venue,
         "venue_oid": stop_row["venue_oid"],
         "reject_reason": stop_row["reject_reason"],
         "attempt": stop_row["attempt"],
+        "reanchored": stop.reanchored,
         "ack": ({"accepted": stop.ack.accepted, "resting": stop.ack.resting,
                  "filled": str(stop.ack.filled_size),
                  "avg_price": str(stop.ack.avg_price) if stop.ack.avg_price is not None

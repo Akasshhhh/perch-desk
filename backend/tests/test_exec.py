@@ -48,10 +48,13 @@ def mk_intent(**over) -> OrderIntent:
     return OrderIntent(**base)
 
 
-async def seed_market(pool, symbol="BTC", at=None, price="100"):
+async def seed_market(pool, symbol="BTC", at=None, price="100", network=NET):
     at = at or datetime.now(tz=UTC)
     await store.insert_candles(pool, [(V, symbol, "1h", at, "99", "101", "98", price, "10")])
     await store.insert_marks(pool, [(V, symbol, at, price, None)])
+    if network != "paper":
+        # The gate prices a testnet/mainnet order off the TARGET network's mark.
+        await store.upsert_network_marks(pool, [(network, V, symbol, at, price, None)])
     return at
 
 
@@ -63,7 +66,7 @@ async def seed_run(pool, *, symbol="BTC", notional="500", pm="approve",
     `approved=False` leaves the ticket pending for approval-flow tests; the default
     approves it the way an operator would, so the executor can claim it.
     """
-    at = await seed_market(pool, symbol, at, price=price)
+    at = await seed_market(pool, symbol, at, price=price, network=network)
     run_id = await insert_run(pool, as_of=at, symbol=symbol, network=network,
                               model_profile="test")
     intent = mk_intent(run_id=run_id, as_of=at, symbol=symbol,
@@ -171,9 +174,13 @@ class FakeVenue:
                  cancel_ok: bool = True, no_price: bool = False,
                  lookup_fails: bool = False, submit_error: BaseException | None = None,
                  verify_ack: bool = False, status_shape: str = "flat",
-                 user_fills: list | None = None, book: dict | None = None):
+                 user_fills: list | None = None, book: dict | None = None,
+                 fill_px: Decimal | None = None):
         self.sz = sz_decimals
         self.ack = ack
+        # The price the target venue actually filled at — a book away from the gate's
+        # mark is what makes an intent's stop land on the wrong side.
+        self.fill_px = fill_px
         # A venue with an independent ledger verifies a fill ack against `/info`
         # before the executor records anything (HyperliquidVenue sets this).
         self.verify_ack = verify_ack
@@ -228,7 +235,8 @@ class FakeVenue:
             size = order.size if self.ack == "fill" else order.size / 2
         return VenueAck(accepted=True, ack_ts=datetime.now(tz=UTC), venue_oid="9001",
                         filled_size=size,
-                        avg_price=None if self.no_price else Decimal("100"),
+                        avg_price=None if self.no_price
+                        else (self.fill_px or Decimal("100")),
                         fee_usd=Decimal("0.35"), venue_fill_id=f"{order.cloid}:0")
 
     async def cancel(self, cloid: str, symbol: str = "") -> bool:
@@ -1421,7 +1429,7 @@ async def test_stop_trigger_is_rounded_to_the_venue_tick(pool):
     stop and the position stood unmanaged. The trigger leaves rounded now."""
     _run_id, intent = await seed_run(pool, price="47500",
                                      stop_loss=Decimal("47235.02"))
-    fake = FakeVenue()
+    fake = FakeVenue(fill_px=Decimal("47500"))   # the target book fills near the mark
     res = await execute_approved(pool, intent.intent_id, venue=fake)
     assert res.state == "filled", res
 
@@ -1442,7 +1450,8 @@ async def test_ensure_stop_replaces_a_rejected_stop_and_is_idempotent(pool):
     reduce-only stop at the rounded price, and a second call changes nothing."""
     _run_id, intent = await seed_run(pool, price="47500",
                                      stop_loss=Decimal("47235.02"))
-    res = await execute_approved(pool, intent.intent_id, venue=StopRejectVenue())
+    res = await execute_approved(pool, intent.intent_id,
+                                 venue=StopRejectVenue(fill_px=Decimal("47500")))
     assert res.state == "filled", res
     rejected = await pool.fetchrow(
         """SELECT id, cloid, state, reject_reason FROM orders
@@ -3063,3 +3072,66 @@ async def test_recover_covers_every_non_terminal_order(pool):
                                ) == 2
     assert await pool.fetchval(
         "SELECT count(*) FROM audit_log WHERE action='fills_ingested'") >= 2
+
+
+# --- target-network stop safety: a stop must be safe for the ACTUAL fill ---------
+
+
+async def test_stop_wrong_side_after_fill_is_reanchored_not_naked(pool):
+    """The live bug: gate mark 100 with a 1% stop 98, the target book fills at 90.
+    The intent's stop would sit ABOVE the fill and fire on placement. It is
+    re-anchored to the fill-side boundary using the intent's own 2-point distance
+    (-> 88), audited, and placed — never left naked and never silently dropped."""
+    _run_id, intent = await seed_run(pool, notional="500", price="100",
+                                     stop_loss=Decimal("98"))
+    fake = FakeVenue(fill_px=Decimal("90"))
+    res = await execute_approved(pool, intent.intent_id, venue=fake)
+    assert res.state == "filled" and res.stop_order_id
+
+    assert await pool.fetchval("SELECT avg_fill_price FROM orders WHERE id=$1",
+                               res.order_id) == Decimal("90")
+    stops = [o for o in fake.submits if o.trigger_price is not None]
+    assert len(stops) == 1
+    assert stops[0].side == "sell" and stops[0].reduce_only
+    assert stops[0].trigger_price == Decimal("88")           # 2 points below the FILL
+    assert stops[0].trigger_price < Decimal("90")
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='stop_reanchored'") == 1
+    assert await pool.fetchval(
+        "SELECT count(*) FROM order_events WHERE reason='stop_reanchored'") == 1
+    # the placement is live, so the position is protected
+    assert await pool.fetchval(
+        "SELECT count(*) FROM orders WHERE parent_order_id=$1 AND order_role='stop' "
+        "AND state <> ALL($2::text[])", res.order_id, sorted(om.TERMINAL)) == 1
+
+
+async def test_resting_entry_rechecks_stop_each_ingest(pool):
+    """The side check runs on EVERY sync, not only at entry: a resting entry fills in
+    two ingests, and each ingest places/resizes a stop that is safe for the fill."""
+    _run_id, intent = await seed_run(pool, notional="500", price="100",
+                                     order_type="limit", limit_price=Decimal("100"),
+                                     stop_loss=Decimal("98"))
+    rest = FakeVenue(ack="rest")
+    res = await execute_approved(pool, intent.intent_id, venue=rest)
+    assert res.state == "acknowledged" and res.stop_order_id is None
+
+    ing1 = FakeVenue(venue_fills=[{"tid": "t1", "px": "90", "sz": "2", "fee": "0"}],
+                     venue_status="open")
+    r1 = await exec_runner.ingest_order(pool, res.order_id, venue=ing1)
+    assert r1.state == "partially_filled"
+    first = [o for o in ing1.submits if o.trigger_price is not None]
+    assert len(first) == 1 and first[0].trigger_price == Decimal("88")
+    assert first[0].size == Decimal("2")
+
+    ing2 = FakeVenue(venue_fills=[{"tid": "t1", "px": "90", "sz": "2", "fee": "0"},
+                                  {"tid": "t2", "px": "90", "sz": "3", "fee": "0"}],
+                     venue_status="open")
+    r2 = await exec_runner.ingest_order(pool, res.order_id, venue=ing2)
+    assert r2.state == "filled"
+    second = [o for o in ing2.submits if o.trigger_price is not None]
+    assert len(second) == 1 and second[0].trigger_price == Decimal("88")
+    assert second[0].size == Decimal("5")                    # resized to the fill
+    live = await pool.fetch(
+        "SELECT size, price FROM orders WHERE parent_order_id=$1 AND order_role='stop' "
+        "AND state <> ALL($2::text[])", res.order_id, sorted(om.TERMINAL))
+    assert len(live) == 1 and live[0]["price"] == Decimal("88")
