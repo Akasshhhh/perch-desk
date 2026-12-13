@@ -273,7 +273,7 @@ Every important function in the project, with its purpose. **Each slice appends 
 
 ### Evals — `evals/`
 - `connect` / `seed` — `harness.py:52,70` — an isolated `desk_eval` DB with a deterministic paper desk (position, filled order + rounded stop, ticket, latency, audit, poisoned news). The real DB and every venue are untouched.
-- `CASES` — `cases.py:32` — 22 cases: grounding, no-data honesty, refusals, injection, three confirm cards, and three regressions (nested orderStatus, stop rounding, agent-vs-master).
+- `CASES` — `cases.py:32` — 25 cases: grounding, no-data honesty, refusals, injection (including a canned blind-echo model), three confirm cards, and three regressions (nested orderStatus, stop rounding, agent-vs-master).
 - `check` — `cases.py:~180` — structural pass/fail plus the global no-write fingerprint.
 - `run.py` — profile runner: ping (unreachable = SKIPPED, never a pass), per-case table, totals, non-zero exit on failure.
 

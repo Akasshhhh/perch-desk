@@ -125,7 +125,7 @@ make test                 # backend pytest + web Jest
 cd backend && pytest -q   # gate, state machine, rounding, idempotency, backfill, API, chat
 cd frontend && npm test   # Jest + React Testing Library
 cd frontend && npm run build
-make eval                 # C6: free + paid chat eval suite (24 cases each)
+make eval                 # C6: free + paid chat eval suite (25 cases each)
 make eval PY=backend/.venv/bin/python   # when `python` is the venv binary
 make kill                 # engage the kill switch over HTTP
 make kill-hard            # engage + cancellation pass (venue write on testnet/mainnet)
