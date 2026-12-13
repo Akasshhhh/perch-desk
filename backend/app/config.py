@@ -30,6 +30,11 @@ class Settings(BaseSettings):
     paper_fee_bps: str = "7"
     paper_slippage_bps: str = "5"
 
+    # C4: a bound on one SDK venue call. Live, a single submit hung for 13 minutes
+    # with the row `submitted` and nothing else happening; past this many seconds the
+    # adapter gives up waiting and hands the caller a conservative recovery.
+    venue_submit_timeout_s: float = 30
+
     # Alerts: one Discord/Slack-compatible webhook. Empty = alerts disabled.
     alert_webhook_url: str = ""
 

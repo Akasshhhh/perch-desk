@@ -30,7 +30,7 @@ import asyncpg
 from app.config import settings
 from app.exec import orders as om
 from app.exec.hyperliquid import parse_order_status
-from app.exec.venue import Venue, VenueError, build_venue
+from app.exec.venue import SubmitTimeout, Venue, VenueError, build_venue
 from app.risk.audit import audit
 
 READ_ONLY = True  # reconcile never writes venue state; --cancel-dry-run only reads
@@ -344,7 +344,7 @@ async def cancel_open_orders(pool: asyncpg.Pool, network: str, *,
             # hold the outcome, so the pass continues instead of dying mid-way and
             # leaving the rest of the book uncancelled.
             report["skipped"].append({"cloid": snap["cloid"], "reason": f"duplicate: {e}"})
-        except (om.IllegalTransition, VenueError) as e:
+        except (om.IllegalTransition, SubmitTimeout, VenueError) as e:
             report["failed"].append({"cloid": snap["cloid"], "reason": str(e)})
     # A partially filled entry that has just been cancelled still leaves a position,
     # and this pass may have cancelled its stop: the reduce-only stop is re-placed to
@@ -354,7 +354,7 @@ async def cancel_open_orders(pool: asyncpg.Pool, network: str, *,
         try:
             await _sync_stop(pool, venue, order_id, network=network, run_id=None,
                              actor=actor)
-        except (om.DuplicateOrder, om.IllegalTransition, VenueError) as e:
+        except (om.DuplicateOrder, om.IllegalTransition, SubmitTimeout, VenueError) as e:
             report["failed"].append({"order_id": str(order_id),
                                      "reason": f"stop resync: {type(e).__name__}: {e}"})
     await venue.aclose()

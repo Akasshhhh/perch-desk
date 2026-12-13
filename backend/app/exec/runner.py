@@ -47,7 +47,7 @@ from app.exec.hyperliquid import round_price as _rp
 from app.exec.hyperliquid import round_price_side as _rps
 from app.exec.hyperliquid import round_size as _rs
 from app.exec.reconcile import _dec, venue_open_keys  # numeric normaliser, open-order keys
-from app.exec.venue import Venue, VenueAck, VenueError, VenueOrder, build_venue
+from app.exec.venue import SubmitTimeout, Venue, VenueAck, VenueError, VenueOrder, build_venue
 from app.risk import approvals
 from app.risk.audit import audit
 from app.risk.gate import gate
@@ -348,7 +348,9 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
         # locally — the venue is asked by cloid, and a failure to ask keeps the row
         # non-terminal so its cloid is reused, never re-issued. Only a clean "no such
         # cloid, no fills" answer may expire it, and only for an error that proves the
-        # call itself was a transport attempt; an unexpected exception defers instead.
+        # call itself was a transport attempt; an unexpected exception — and the
+        # adapter's `SubmitTimeout`, whose SDK thread may still land the order —
+        # defers instead.
         return await _recover(
             pool, venue, order_id, cloid, network, run_id, intent_id, e,
             expire_when_absent=isinstance(e, (TimeoutError, OSError, VenueError)))
@@ -812,7 +814,7 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
         if live is not None:
             try:
                 cancelled = await venue.cancel(live["cloid"], parent["symbol"])
-            except (TimeoutError, OSError, VenueError):
+            except (SubmitTimeout, TimeoutError, OSError, VenueError):
                 log.exception("stop cancel failed for %s", live["cloid"])
             if cancelled:
                 await om.transition(pool, live["id"], "cancelled", reason="position_flat",
@@ -849,7 +851,7 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
             cancelled = await venue.cancel(live["cloid"], parent["symbol"])
             if not cancelled:
                 cancel_error = "venue refused the stop cancel"
-        except (TimeoutError, OSError, VenueError):
+        except (SubmitTimeout, TimeoutError, OSError, VenueError):
             log.exception("stop cancel failed for %s", live["cloid"])
             cancel_error = "stop cancel raised"
         if cancel_error is not None:

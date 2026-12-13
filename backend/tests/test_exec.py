@@ -501,6 +501,49 @@ async def test_submit_timeout_without_venue_order_or_fills_expires(pool):
     assert await pool.fetchval("SELECT count(*) FROM fills") == 0
 
 
+async def test_a_hung_sdk_call_times_out_and_defers_without_a_second_order(pool,
+                                                                           monkeypatch):
+    """Live: one SDK submit hung for 13 minutes — the row sat `submitted` and the
+    caller waited. The adapter now bounds the call (`VENUE_SUBMIT_TIMEOUT_S`), and a
+    hang DEFERS: the worker thread may still land the order, so the row keeps its
+    cloid (no expire, no resubmit) and the retry cannot open a second entry."""
+    import time
+
+    info = FakeInfo(MASTER_AND_AGENT)
+    creds = venue_mod.Credentials("testnet", MASTER, KEY, "https://x")
+    v = venue_mod.HyperliquidVenue(creds, read_only=False, info=info, exchange=object())
+    monkeypatch.setattr(settings, "venue_submit_timeout_s", 0.05)
+    monkeypatch.setattr(hl, "place_order", lambda *a, **k: time.sleep(0.4) or {})
+
+    with pytest.raises(venue_mod.SubmitTimeout):
+        await v.submit(VenueOrder(network="testnet", symbol="BTC", side="buy",
+                                  size=Decimal("0.01"), price=Decimal("100"),
+                                  order_type="market", tif="Ioc", cloid="0x" + "cd" * 16))
+
+    # and the executor path: a SubmitTimeout is deferred, never expired/resubmitted
+    _run_id, intent = await seed_run(pool, with_ticket=False)
+    await pool.execute(
+        "INSERT INTO approvals (intent_id, run_id, status) VALUES ($1,$2,'approved')",
+        intent.intent_id, intent.run_id)
+    hung = FakeVenue(submit_error=venue_mod.SubmitTimeout("simulated 13-minute hang"))
+    res = await execute_approved(pool, intent.intent_id, venue=hung)
+    assert res.status == "deferred" and res.state == "submitted", res.reason
+    assert hung.submits == []                                   # nothing was sent
+    assert await pool.fetchval("SELECT count(*) FROM orders") == 1
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='exec_deferred'") == 1
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='exec_expired'") == 0
+
+    # an operator retry reuses the same cloid: the live-entry index refuses a second
+    await pool.execute("UPDATE approvals SET claimed_at=NULL WHERE intent_id=$1",
+                       intent.intent_id)
+    retry = await execute_approved(pool, intent.intent_id, venue=FakeVenue())
+    assert retry.status == "noop", retry.reason
+    assert await pool.fetchval(
+        "SELECT count(*) FROM orders WHERE order_role='entry'") == 1
+
+
 async def test_expired_attempt_retries_with_a_fresh_cloid_and_one_order(pool):
     """A wedged attempt is not permanent: once attempt 0 is terminal the retry gets
     attempt 1 (new cloid) and exactly one order reaches the venue."""

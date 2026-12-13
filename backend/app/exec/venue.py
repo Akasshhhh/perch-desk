@@ -28,6 +28,18 @@ class VenueError(RuntimeError):
     pass
 
 
+class SubmitTimeout(RuntimeError):
+    """One SDK venue call outlived `VENUE_SUBMIT_TIMEOUT_S` (default 30 s).
+
+    Live, a single submit hung for 13 minutes: the row sat `submitted`, the caller
+    waited, and nothing else could happen. `asyncio.wait_for` cannot kill the worker
+    thread, so the SDK call may STILL reach the venue after we stop waiting. That is
+    why this is deliberately NOT a `TimeoutError`/`VenueError`: the executor must
+    DEFER (ask the venue by cloid, keep the row and its cloid, never resubmit) rather
+    than expire the row and free the cloid for a second order.
+    """
+
+
 @dataclass(frozen=True)
 class VenueOrder:
     network: str
@@ -311,15 +323,24 @@ class HyperliquidVenue:
                     await asyncio.to_thread(
                         hl.update_leverage, self._exchange_client(),
                         int(order.leverage), order.symbol)
-            res = await asyncio.to_thread(
-                hl.place_order, self._exchange_client(),
-                symbol=order.symbol, is_buy=order.side == "buy", size=order.size,
-                limit_price=order.price, tif=order.tif,
-                trigger_price=order.trigger_price, reduce_only=order.reduce_only,
-                cloid=order.cloid,
-                # The adapter rounds a trigger price with the venue's own rules; it
-                # refuses to send one unrounded, so it needs the symbol's decimals.
-                sz_decimals=await self.sz_decimals(order.symbol))
+            try:
+                res = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        hl.place_order, self._exchange_client(),
+                        symbol=order.symbol, is_buy=order.side == "buy", size=order.size,
+                        limit_price=order.price, tif=order.tif,
+                        trigger_price=order.trigger_price, reduce_only=order.reduce_only,
+                        cloid=order.cloid,
+                        # The adapter rounds a trigger price with the venue's own rules;
+                        # it refuses to send one unrounded, so it needs the symbol's
+                        # decimals.
+                        sz_decimals=await self.sz_decimals(order.symbol)),
+                    timeout=settings.venue_submit_timeout_s)
+            except TimeoutError as e:
+                raise SubmitTimeout(
+                    f"{self.network} submit for cloid {order.cloid} exceeded "
+                    f"{settings.venue_submit_timeout_s}s; the order may still reach the "
+                    f"venue — recover by cloid, never resubmit") from e
         # The ack timestamp is taken AFTER the venue round trip returns, otherwise
         # the latency histogram measures local work and hides the venue.
         now = datetime.now(tz=UTC)
@@ -340,8 +361,18 @@ class HyperliquidVenue:
     async def cancel(self, cloid: str, symbol: str) -> bool:
         if self.read_only:
             raise VenueError(f"{self.network} venue is read-only until an operator unlocks it")
-        res = await asyncio.to_thread(hl.cancel_by_cloid, self._exchange_client(),
-                                      symbol, cloid)
+        try:
+            res = await asyncio.wait_for(
+                asyncio.to_thread(hl.cancel_by_cloid, self._exchange_client(),
+                                  symbol, cloid),
+                timeout=settings.venue_submit_timeout_s)
+        except TimeoutError as e:
+            # Same rule as the submit: a hung cancel is unknown, not failed — the
+            # caller keeps the row live rather than claiming a cancel it never saw.
+            raise SubmitTimeout(
+                f"{self.network} cancel for cloid {cloid} exceeded "
+                f"{settings.venue_submit_timeout_s}s; the order may still be live"
+            ) from e
         return isinstance(res, dict) and res.get("status") == "ok"
 
     async def open_orders(self) -> list[dict]:
@@ -413,6 +444,7 @@ def build_venue(network: str, *,
 
 
 __all__ = [
-    "Credentials", "HyperliquidVenue", "PaperVenue", "RoundError", "Venue", "VenueAck",
-    "VenueError", "VenueOrder", "build_venue", "load_credentials", "verify_identity",
+    "Credentials", "HyperliquidVenue", "PaperVenue", "RoundError", "SubmitTimeout", "Venue",
+    "VenueAck", "VenueError", "VenueOrder", "build_venue", "load_credentials",
+    "verify_identity",
 ]
