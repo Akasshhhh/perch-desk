@@ -74,6 +74,7 @@ SYSTEM_PLAN = (
     "news = headlines; list_runs/get_run = why, decisions and run history; latency and "
     "audit = execution trail. If the question names an ORDER concept (stop, trigger, "
     "fill, order state), call orders (or fills) — never answer that from positions. "
+    "Never say data is missing or empty until a tool returned no rows: call first. "
     "You may propose at most one write INTENT: start_run (symbol) for 'run/analyse X'; "
     "cut_position (symbol, fraction) for 'cut/reduce/close half of X'; kill_all for "
     "'kill/stop/halt everything'. A write intent NEVER executes: the user must confirm "
