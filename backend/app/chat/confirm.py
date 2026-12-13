@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_CEILING, Decimal
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -81,7 +81,11 @@ async def _cut_terms(pool: asyncpg.Pool, args: dict, network: str) -> dict:
     if price is None:
         raise ConfirmError(f"no stored mark price for {symbol}; cannot size the cut")
     price = Decimal(price)
-    notional = (abs(size) * price * fraction).quantize(Decimal("0.01"))
+    # Round the notional UP to the cent. Rounded down, the executor's
+    # floor(notional / price) comes out one lot smaller than the position — exactly
+    # how the live 0.0001 ETH dust was created — and a close-all 0.0161 became 0.0160.
+    notional = (abs(size) * price * fraction).quantize(Decimal("0.01"),
+                                                       rounding=ROUND_CEILING)
     return {"symbol": symbol, "fraction": fraction, "position_size": size,
             "side": Side.SELL.value if size > 0 else Side.BUY.value,
             "price": price, "notional_usd": notional}

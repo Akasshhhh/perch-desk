@@ -1911,6 +1911,48 @@ def test_sdk_wire_accepts_every_numeric_we_hand_it():
              "cloid": None}, asset=3)
 
 
+async def test_a_close_all_sends_the_whole_position_not_a_shaved_fraction(pool):
+    """Live dust: a flatten was sized `floor(notional / price)` from a notional
+    rounded to cents, so a 0.0081 position went out as 0.0080 and kept a lot."""
+    await pool.execute(
+        """INSERT INTO positions (network, symbol, size, entry_price, mark_price)
+           VALUES ($1,'ETH',0.0081,1500,1500)""", NET)
+    _run_id, intent = await seed_run(pool, symbol="ETH", notional="12.15", side="sell",
+                                     reduce_only=True, price="1510")   # mark drifted up
+    venue = FakeVenue(sz_decimals=4, no_price=True)
+    res = await execute_approved(pool, intent.intent_id, venue=venue)
+    assert res.status == "executed", res.reason
+    assert venue.submits[0].size == Decimal("0.0081")       # not floor(12.15/1510)
+    assert await pool.fetchval(
+        "SELECT size FROM positions WHERE network=$1 AND symbol='ETH'", NET) == 0
+
+
+async def test_two_half_cuts_then_a_close_all_leaves_no_lot_behind(pool):
+    """The live sequence: 0.0161 -> 0.0081 -> 0.0041, and the last close sat below the
+    venue minimum (so the gate and the executor both refused it). Each step is the
+    real chat card sizing, and the last one must flatten."""
+    from app.chat import confirm as chat_confirm
+
+    await pool.execute(
+        """INSERT INTO positions (network, symbol, size, entry_price, mark_price)
+           VALUES ($1,'ETH',0.0161,1500,1500)""", NET)
+    venue = FakeVenue(sz_decimals=4, no_price=True)
+    for fraction in ("0.5", "0.5", "1"):
+        card = await chat_confirm.summary(
+            pool, "cut_position", {"symbol": "ETH", "fraction": fraction}, network=NET)
+        _run_id, intent = await seed_run(
+            pool, symbol="ETH", notional=card["notional_estimate_usd"], side="sell",
+            reduce_only=True, price="1510")     # seed_run asserts the gate passes
+        res = await execute_approved(pool, intent.intent_id, venue=venue)
+        assert res.status == "executed", (fraction, res.reason)
+        assert res.state == "filled", (fraction, res.state)
+
+    # the last two closes were below the venue minimum — allowed for a close only
+    assert venue.submits[-1].size * venue.submits[-1].price < Decimal("10")
+    assert await pool.fetchval(
+        "SELECT size FROM positions WHERE network=$1 AND symbol='ETH'", NET) == 0
+
+
 async def test_reduce_only_reaches_the_venue_bound_order(pool):
     """Live bug: `_venue_order` dropped `reduce_only`, so a close would reach the
     venue as an ordinary order that can open (and flip) a position while the row

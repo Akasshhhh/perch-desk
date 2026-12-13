@@ -10,8 +10,11 @@ Order of operations (each one refuses rather than guesses):
    stale data, a raised kill switch, or a locked network (B3);
 4. refuse a PM-rejected decision (B6) and any run/verdict network mismatch (B2);
 5. build a venue for the ACTIVE network only (mainnet with no key never builds);
-6. round to venue rules and re-check min notional AFTER the floor (B13); the
-   gated notional is the hard ceiling — no slippage wrapper;
+6. round to venue rules: a reduce-only order sizes from the POSITION (a flatten is
+   the whole floored position, never a re-derived fraction of it) and is exempt
+   from the venue minimum and the gated-notional shrink, because it cannot add
+   exposure; an opening order re-checks the minimum AFTER the floor (B13) and the
+   gated notional is its hard ceiling — no slippage wrapper;
 7. run the state machine: intent -> checked -> submitted -> ack; one conditional
    UPDATE + event per move; the fill and the position land in the same tx (B8);
 8. re-read the kill switch and the mainnet unlock window immediately before the
@@ -112,6 +115,18 @@ async def _refuse(pool: asyncpg.Pool, intent_id: UUID, run_id: UUID, reason: str
                     network=network, run_id=run_id,
                     payload={"intent_id": str(intent_id), "reason": reason})
     return ExecResult(status="refused", reason=reason)
+
+
+async def _position_terms(pool: asyncpg.Pool, network: str,
+                          symbol: str) -> tuple[Decimal, Decimal | None]:
+    """(abs position size, its mark) — the size ceiling for a reduce-only order."""
+    row = await pool.fetchrow(
+        """SELECT size, coalesce(mark_price, entry_price) AS px FROM positions
+            WHERE network=$1 AND symbol=$2""", network, symbol)
+    if row is None:
+        return Decimal(0), None
+    px = Decimal(row["px"]) if row["px"] is not None else None
+    return abs(Decimal(row["size"] or 0)), px
 
 
 def _venue_order(intent: OrderIntent, sz: Decimal, cloid: str, price: Decimal, *,
@@ -218,6 +233,19 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
 
     sz_dec = await venue.sz_decimals(intent.symbol)
     size = _rs(intent.notional_usd / ref, sz_dec)
+    # A close sizes from the POSITION, never from a cents-rounded notional: the live
+    # dust was 2x floor(0.0161 / 2) = 0.0160, leaving 0.0001 that the gate then
+    # refused. `close_all` means the intent covers the whole position at the
+    # position's OWN mark (the price the card was cut at), so a drifted gate mark
+    # cannot shave a lot off a flatten; anything less sends the requested slice.
+    close_all = False
+    pos_floor = Decimal(0)
+    if intent.reduce_only:
+        pos, pos_mark = await _position_terms(pool, network, intent.symbol)
+        pos_floor = _rs(pos, sz_dec)
+        if pos_floor > 0:
+            close_all = pos_mark is not None and intent.notional_usd >= pos * pos_mark
+            size = pos_floor if close_all else min(size, pos_floor)
     if size <= 0:
         return await _stop(reason=f"size rounds to zero at {sz_dec} decimals")
     if intent.order_type.value == "market":
@@ -245,16 +273,22 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
         px = _rps(Decimal(intent.limit_price or ref), sz_dec, side=intent.side.value)
         tif = intent.time_in_force.value
     notional = size * px
-    if notional > intent.notional_usd:
+    if notional > intent.notional_usd and not close_all:
         # Venue tick rounding pushed the price up: shrink the size, never grow it.
+        # A reduce-only close is exempt: its size is already capped at the position,
+        # so it cannot add exposure and the drift cannot be a risk increase — the
+        # position is the ceiling. Shrinking a flatten is how dust is born.
         size = _rs(intent.notional_usd / px, sz_dec)
         notional = size * px
-    if size <= 0 or notional > intent.notional_usd:
+    if size <= 0 or (notional > intent.notional_usd and not close_all):
         return await _stop(reason=f"gated_notional_ceiling: {notional} > "
                                   f"{intent.notional_usd} at {px}")
     try:
-        # B13: the floor happens first, then the venue minimum is re-checked.
-        check_min_notional(size, ref)
+        # B13: the floor happens first, then the venue minimum is re-checked — but
+        # only for an order that can ADD exposure. The venue accepts a reduce-only
+        # close below the minimum; refusing one strands risk on the book.
+        if not (intent.reduce_only and pos_floor > 0):
+            check_min_notional(size, ref)
     except RoundError as e:
         return await _stop(reason=str(e))
 
