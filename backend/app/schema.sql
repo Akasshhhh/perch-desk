@@ -357,6 +357,12 @@ CREATE TABLE IF NOT EXISTS latency_samples (
     latency_ms      integer     NOT NULL
 );
 CREATE INDEX IF NOT EXISTS latency_samples_network_idx ON latency_samples (network);
+-- Two numbers per ack, both ending at the same local ack clock:
+--   latency_ms    spec metric: gate market-data ts -> venue ack (stored above)
+--   venue_rtt_ms  pure venue round trip: submit start -> venue ack
+-- ADD COLUMN IF NOT EXISTS so an existing DB migrates instead of needing a rebuild.
+ALTER TABLE latency_samples ADD COLUMN IF NOT EXISTS submit_ts timestamptz;
+ALTER TABLE latency_samples ADD COLUMN IF NOT EXISTS venue_rtt_ms integer;
 
 -- Every reconcile run records what it saw. Never overwrites local order state —
 -- diffs are resolved by an operator (resolved_by/resolved_at), history is kept.

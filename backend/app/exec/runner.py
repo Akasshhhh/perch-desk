@@ -33,6 +33,7 @@ a lookup that could not be made leaves the row live so the retry reuses its cloi
 import json
 import logging
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID
 
@@ -347,7 +348,9 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
                               "no order was sent")
 
     try:
+        submit_ts = datetime.now(tz=UTC)
         ack = await venue.submit(vorder)
+        ack_ts = datetime.now(tz=UTC)
     except Exception as e:  # noqa: BLE001 — see _recover: never lose the row
         # EVERY submit failure is conservative: a transport error, a venue reject and
         # an unexpected local exception alike. Nothing here decides the order's fate
@@ -362,7 +365,8 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
             expire_when_absent=isinstance(e, (TimeoutError, OSError, VenueError)))
 
     result = await _settle(pool, venue, intent, order_id, cloid, ack, size, tif,
-                           network, run_id, intent_id, mark_ts, ref, px)
+                           network, run_id, intent_id, mark_ts, ref, px,
+                           submit_ts=submit_ts, ack_ts=ack_ts)
 
     # Protective stop: sized to what filled, resting on the venue as a reduce-only
     # trigger order; a rest that never fills records a pending stop instead. The stop
@@ -652,8 +656,13 @@ async def _ack_unverified(venue: Venue, cloid: str) -> dict | None:
 async def _settle(pool: asyncpg.Pool, venue: Venue, intent: OrderIntent, order_id: UUID,
                   cloid: str, ack: VenueAck, size: Decimal, tif: str, network: str,
                   run_id: UUID, intent_id: UUID, mark_ts, ref: Decimal,
-                  px: Decimal) -> ExecResult:
-    """Apply the ack: transition, fill+position (same tx), latency, audit."""
+                  px: Decimal, *, submit_ts: datetime, ack_ts: datetime) -> ExecResult:
+    """Apply the ack: transition, fill+position (same tx), latency, audit.
+
+    Two latency numbers leave here, both ending at the same local ack clock:
+    `latency_ms` is the spec metric (gate market-data ts -> venue ack) and
+    `venue_rtt_ms` is the pure venue round trip (submit start -> venue ack).
+    """
     if not ack.accepted:
         await om.transition(pool, order_id, "rejected", reason="venue_reject",
                             payload={"reject_reason": ack.reject_reason},
@@ -717,9 +726,10 @@ async def _settle(pool: asyncpg.Pool, venue: Venue, intent: OrderIntent, order_i
                 "venue_fill_id": ack.venue_fill_id or f"{cloid}:0"}
 
     latency_ms = None
+    venue_rtt_ms = max(0, int((ack_ts - submit_ts).total_seconds() * 1000))
     sets = {"venue_oid": ack.venue_oid}
     if mark_ts is not None:
-        latency_ms = max(0, int((ack.ack_ts - mark_ts).total_seconds() * 1000))
+        latency_ms = max(0, int((ack_ts - mark_ts).total_seconds() * 1000))
         sets["latency_ms"] = latency_ms
     row = await om.transition(
         pool, order_id, to_state, reason=state_reason or "venue_ack",
@@ -732,6 +742,7 @@ async def _settle(pool: asyncpg.Pool, venue: Venue, intent: OrderIntent, order_i
                      "network": network, "run_id": run_id, "order_id": order_id,
                      "payload": {"intent_id": str(intent_id), "cloid": cloid,
                                  "state": to_state, "latency_ms": latency_ms,
+                                 "venue_rtt_ms": venue_rtt_ms,
                                  "filled": str(ack.filled_size), "mark": str(ref)}})
 
     log.info("order %s %s %s -> %s", order_id, intent.symbol, intent.side.value,
@@ -745,9 +756,9 @@ async def _settle(pool: asyncpg.Pool, venue: Venue, intent: OrderIntent, order_i
         async with pool.acquire() as conn:
             await conn.execute(
                 """INSERT INTO latency_samples (order_id, network, market_data_ts, ack_ts,
-                                                latency_ms)
-                   VALUES ($1,$2,$3,$4,$5)""",
-                order_id, network, mark_ts, ack.ack_ts, latency_ms)
+                                                latency_ms, submit_ts, venue_rtt_ms)
+                   VALUES ($1,$2,$3,$4,$5,$6,$7)""",
+                order_id, network, mark_ts, ack_ts, latency_ms, submit_ts, venue_rtt_ms)
 
     return ExecResult(status="executed", order_id=order_id, state=row["to_state"],
                       filled_size=str(ack.filled_size) if ack.filled_size else None,
