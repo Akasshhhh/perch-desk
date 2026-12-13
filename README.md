@@ -30,8 +30,15 @@ cookie holding an HMAC of it, and never appears in client JS or `NEXT_PUBLIC_*`.
 | Service | URL |
 | --- | --- |
 | web (Next.js) | <http://localhost:3000> |
-| api (FastAPI) | <http://localhost:8000/docs> |
-| postgres | `localhost:5432` (`desk/desk`) |
+| api (FastAPI) | <http://127.0.0.1:8000/docs> |
+| postgres | `127.0.0.1:5432` (`desk/desk`) |
+
+`db` and `api` are published on **127.0.0.1 only**; the web tier is the single entry
+point and proxies every call server-side. The compose defaults
+(`OPERATOR_PASSWORD=change-me`, `APP_SECRET=change-me`) exist so the demo runs with no
+`.env`; they are demo-only, and both must be set — with `APP_SECRET` unset the web
+tier refuses to create a session rather than key the cookie HMAC on an empty secret.
+Replace both before exposing port 3000 beyond localhost.
 
 A `free` run needs a model endpoint. The default is a local Ollama
 (`FREE_LLM_MODEL=qwen2.5:7b`); run `ollama serve` and `ollama pull qwen2.5:7b`.
@@ -58,7 +65,10 @@ API_BASE_URL=http://localhost:8000 OPERATOR_PASSWORD=change-me APP_SECRET=change
 ```
 
 The web app reads `API_BASE_URL` (server-side, default `http://localhost:8000`),
-`OPERATOR_PASSWORD` and `APP_SECRET`. None of them are `NEXT_PUBLIC_*`.
+`OPERATOR_PASSWORD` and `APP_SECRET`. None of them are `NEXT_PUBLIC_*`. Both
+credentials must be set or sign-in is disabled (`503`). The session cookie is
+`httpOnly` + `SameSite=strict`, and every state-changing web route rejects a
+foreign `Origin`/`Referer` with `403`; login attempts are throttled per client IP.
 
 ## Switching network and model profile
 

@@ -8,7 +8,8 @@ services:
       POSTGRES_PASSWORD: desk
       POSTGRES_DB: desk
     ports:
-      - "5432:5432"
+      # Localhost only: a demo database must never be reachable from the LAN.
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -27,7 +28,10 @@ services:
       VENUE: hyperliquid
       NETWORK: ${NETWORK:-paper}
       MODEL_PROFILE: ${MODEL_PROFILE:-free}
-      # Demo defaults so `docker compose up` can sign in with no .env. Change both.
+      # Demo defaults so `docker compose up` can sign in with no .env. Both are
+      # demo-only: change them for anything but a localhost demo. APP_SECRET keys the
+      # web session HMAC — leaving it unset (or empty) disables sign-in entirely.
+      # The operator password is the ONLY mutating credential; mainnet stays locked.
       OPERATOR_PASSWORD: ${OPERATOR_PASSWORD:-change-me}
       APP_SECRET: ${APP_SECRET:-change-me}
       # In-container, host Ollama is not "localhost". Override the .env value so
@@ -36,7 +40,9 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
-      - "8000:8000"
+      # Localhost only: the API holds venue keys and the operator password route, so
+      # it is not published on 0.0.0.0. The web tier is the only entry point.
+      - "127.0.0.1:8000:8000"
     depends_on:
       db:
         condition: service_healthy
@@ -54,6 +60,8 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
+      # The only port published beyond localhost: the browser talks to Next.js, and
+      # Next.js proxies every read/write server-side.
       - "3000:3000"
     depends_on:
       - api
