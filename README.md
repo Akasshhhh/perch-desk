@@ -100,6 +100,7 @@ carries its network, client order id, gate verdict, and a persisted state histor
 | Negative checks | ~30 refusal cases (limits, network, keys, kill, cloid replay, future `as_of`) |
 | Paid full run | 15 agent stages, intent + gate pass, **~96 s**, **$0.0057** |
 | Testnet fees | ~**$0.33** across validation |
+| Order latency (controlled, testnet) | spec p50 **7.8s** / p95 **9.2s**; venue RTT p50 **4.4s** / p95 **4.7s** (20/20 flat) |
 
 Order latency is gate-mark → venue ack; the testnet matrix measured p50 **~4.8 s** including
 the approval harness, with sub-second first-send acks. The paid model p50 is the meaningful

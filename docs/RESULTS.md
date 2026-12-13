@@ -164,6 +164,22 @@ stress matrix); the first-send venue round trip is sub-second after the gate and
 approval work. On paper and in the paid demo path, order ack p50 is a few
 seconds; treat the p95 as "includes a stale-data sample", not venue RTT.
 
+### Controlled 20-order set (2026-12-13)
+
+20 SOL entries, **$25 notional, 1x, marketable IOC**, fresh venue-book mark before
+every gate, approve/execute in the same process with no human delay, close-until-flat
+after each entry. 20/20 filled, 20/20 flat, 67 fills, **$0.4705** venue fees.
+
+| Metric | p50 | p95 |
+| --- | --- | --- |
+| Spec latency (gate mark → ack) | **7,834 ms** | **9,154 ms** |
+| Venue RTT (submit → ack) | **4,386 ms** | **4,677 ms** |
+
+The earlier 43-sample number above includes approval/data age and one stale-mark
+outlier; this controlled population is the fair comparison. The dev resolver failed
+during the session, so the harness pinned the venue IP in-process; the RTT is
+venue/SDK + network, not DNS. Raw samples: `docs/latency-controlled-2026-12-13.csv`.
+
 ## Total LLM spend
 
 Cost-corrected run cost across recorded runs: **$0.0486** (118 runs; includes
