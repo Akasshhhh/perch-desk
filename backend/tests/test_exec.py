@@ -102,12 +102,13 @@ class FakeInfo:
 
     def __init__(self, roles: dict[str, dict], *, role_error: bool = False,
                  order_status: dict | None = None, order_status_shape: str = "nested",
-                 fills: list | None = None):
+                 fills: list | None = None, book: dict | None = None):
         self.roles = {k.lower(): v for k, v in roles.items()}
         self.role_error = role_error
         self.order_status = order_status
         self.order_status_shape = order_status_shape
         self.fills = [{"oid": 42, "tid": 7}] if fills is None else fills
+        self.book = book
         self.calls: list[tuple[str, dict]] = []
 
     def post(self, path, body):
@@ -116,6 +117,8 @@ class FakeInfo:
             if self.role_error:
                 raise ConnectionError("venue lookup down")
             return self.roles.get(body["user"].lower(), {"role": None})
+        if body["type"] == "l2Book":
+            return self.book or {"levels": [[], []]}
         if body["type"] == "orderStatus":
             if self.order_status is not None:
                 return self.order_status
@@ -168,7 +171,7 @@ class FakeVenue:
                  cancel_ok: bool = True, no_price: bool = False,
                  lookup_fails: bool = False, submit_error: BaseException | None = None,
                  verify_ack: bool = False, status_shape: str = "flat",
-                 user_fills: list | None = None):
+                 user_fills: list | None = None, book: dict | None = None):
         self.sz = sz_decimals
         self.ack = ack
         # A venue with an independent ledger verifies a fill ack against `/info`
@@ -189,12 +192,17 @@ class FakeVenue:
         self.no_price = no_price
         self.lookup_fails = lookup_fails
         self.status_shape = status_shape
+        # A book away from the gate mark, keyed by side: {"buy": ask, "sell": bid}.
+        self.book = book
         self.submits: list[VenueOrder] = []
         self.cancelled: list[str] = []
         self._open = open_orders or []
 
     async def sz_decimals(self, symbol: str) -> int:
         return self.sz
+
+    async def best_price(self, symbol: str, side: str) -> Decimal | None:
+        return self.book[side] if self.book else None
 
     async def submit(self, order: VenueOrder) -> VenueAck:
         if self.submit_error is not None:
@@ -396,7 +404,8 @@ async def test_edit_re_gates_and_opens_a_new_pending_ticket(pool):
     out = await execute_approved(pool, new_id)
     assert out.status == "executed"
     size = await pool.fetchval("SELECT size FROM orders WHERE intent_id=$1", new_id)
-    assert Decimal(size) == Decimal("3")  # 300 / mark 100, BTC szDecimals 5
+    # 300 / the IOC's crossing price (paper books the mark + 10 bps = 100.1)
+    assert Decimal(size) == Decimal("2.99700")
     # the edited-out original cannot be executed
     old = await execute_approved(pool, intent.intent_id)
     assert old.status == "refused" and "ticket is edited" in old.reason
@@ -427,8 +436,9 @@ async def test_pm_resize_is_what_the_executor_sizes_from(pool):
     await approvals.decide(pool, intent.intent_id, action="approve")
     out = await execute_approved(pool, intent.intent_id)
     assert out.status == "executed"
+    # 200 / the IOC's crossing price (100.1), never 200 / the gate mark
     assert Decimal(await pool.fetchval("SELECT size FROM orders WHERE intent_id=$1",
-                                       intent.intent_id)) == Decimal("2")  # 200 / 100
+                                       intent.intent_id)) == Decimal("1.99800")
 
 
 # --- B5: a timeout is never a second order ----------------------------------
@@ -694,7 +704,8 @@ async def test_paper_fill_uses_the_gate_mark_timestamp(pool):
     verdict_ts = await pool.fetchval(
         "SELECT data_ts FROM gate_verdicts ORDER BY created_at DESC LIMIT 1")
     assert order["mark_ts"] == verdict_ts
-    assert Decimal(order["size"]) == Decimal("5")
+    # sized off the crossing price (mark + 10 bps), capped by the gated $500
+    assert Decimal(order["size"]) == Decimal("4.99500")
 
 
 async def test_paper_fee_and_slippage_are_deterministic_bps(pool):
@@ -746,10 +757,10 @@ async def test_paper_e2e_event_chain_fill_position_latency(pool):
     fill = await pool.fetchrow("SELECT price, size, fee_usd FROM fills WHERE order_id=$1",
                                res.order_id)
     assert Decimal(fill["price"]) == Decimal("100.0")   # BTC tick: 5bps is below 0.1
-    assert Decimal(fill["fee_usd"]) == Decimal("0.35")  # 500 * 7bps
+    assert Decimal(fill["fee_usd"]).quantize(Decimal("0.01")) == Decimal("0.35")  # ~500 * 7bps
     pos = await pool.fetchrow("SELECT size FROM positions WHERE network=$1 AND symbol='BTC'",
                               NET)
-    assert Decimal(pos["size"]) == Decimal("5")
+    assert Decimal(pos["size"]) == Decimal("4.99500")
 
     lat = await pool.fetchrow("SELECT market_data_ts, ack_ts, latency_ms "
                               "FROM latency_samples WHERE order_id=$1", res.order_id)
@@ -1209,7 +1220,9 @@ async def test_pipeline_auto_mode_executes_after_a_pass(pool, monkeypatch, tmp_p
         "SELECT state, size, mark_ts FROM orders WHERE intent_id=$1 AND order_role='entry'",
         outcome.intent_id)
     assert entry is not None and entry["state"] == "filled"
-    assert Decimal(entry["size"]) == Decimal("5")
+    # The IOC is priced to cross the book (paper's book IS the mark: +10 bps), so
+    # the size shrinks to keep size x price under the gated $500 — never above it.
+    assert Decimal("4.99") < Decimal(entry["size"]) <= Decimal("5")
 
 
 # --- independent review fixes -------------------------------------------------
@@ -1993,15 +2006,16 @@ async def test_operator_resolution_expires_a_phantom_order_and_its_stuck_stop(po
     """The live shape: a `filled` row whose only fill is the fabricated ack aggregate
     (position = the phantom), plus a stuck stop row the venue never got."""
     _run_id, intent = await seed_run(pool, notional="500")
-    res = await execute_approved(pool, intent.intent_id)          # paper: fills 5 @100
+    res = await execute_approved(pool, intent.intent_id)       # paper: fills @100
     assert res.state == "filled" and res.stop_order_id is not None
     assert Decimal((await pool.fetchrow(
-        "SELECT size FROM positions WHERE network=$1 AND symbol='BTC'", NET))["size"]) == 5
+        "SELECT size FROM positions WHERE network=$1 AND symbol='BTC'", NET))["size"]) == \
+        Decimal("4.99500")
 
     out = await rec.resolve_order(pool, res.order_id, state="expired",
                                   reason="venue_unknown_after_ack")
     assert out["from_state"] == "filled" and out["state"] == "expired"
-    assert Decimal(out["filled_size_before"]) == 5
+    assert Decimal(out["filled_size_before"]) == Decimal("4.99500")
     assert Decimal(out["filled_size_after"]) == 0 and out["fills_remaining"] == 0
     assert Decimal(out["position_after"]) == 0
     order = await pool.fetchrow("SELECT state, filled_size FROM orders WHERE id=$1",
@@ -2655,3 +2669,248 @@ async def test_a_fill_a_reject_and_a_kill_each_raise_an_alert(pool, monkeypatch)
     _run2, rejected = await seed_run(pool, with_ticket=False)    # kill blocks the gate
     verdict = await gate(pool, rejected)
     assert verdict.verdict == "reject" and "gate_reject" in seen
+
+
+# --- audit round: stops on a flat book, IOC pricing, recovery edges, ----------
+# --- kill cancel robustness, venue-verified stops, recovery entry point ------
+
+
+async def test_stop_is_never_placed_on_a_flat_position(pool):
+    """The stress-test bug: a deferred fill was ingested after the desk was flat,
+    and `_sync_stop` placed a protective stop for a position that no longer
+    existed. A flat position must cancel any live stop and say why."""
+    _run_id, intent = await seed_run(pool, notional="500")
+    # the venue's own fill detail, so a later re-ingest is a no-op for the fills
+    fills = [{"tid": "flat-1", "px": "100", "sz": "5", "fee": "0.35"}]
+    first = await execute_approved(pool, intent.intent_id,
+                                   venue=FakeVenue(venue_fills=fills))
+    assert first.state == "filled"
+    stop = await pool.fetchrow(
+        """SELECT id, cloid FROM orders WHERE parent_order_id=$1 AND order_role='stop'
+            AND state <> ALL($2::text[])""", first.order_id, sorted(om.TERMINAL))
+    assert stop is not None
+    # the position is gone (flattened by another path), the entry row still says 5
+    await pool.execute(
+        "UPDATE positions SET size=0 WHERE network=$1 AND symbol='BTC'", NET)
+
+    venue = FakeVenue(venue_fills=fills)
+    out = await exec_runner.ingest_order(pool, first.order_id, venue=venue)
+    assert out.state == "filled"                                   # entry unchanged
+
+    assert venue.submits == []                                     # no new stop sent
+    assert venue.cancelled == [stop["cloid"]]                      # the orphan is taken down
+    assert await pool.fetchval("SELECT state FROM orders WHERE id=$1",
+                               stop["id"]) == "cancelled"
+    ev = await pool.fetchrow(
+        """SELECT payload FROM order_events
+            WHERE order_id=$1 AND reason='position_flat'""", stop["id"])
+    assert ev is not None
+    audit_row = await pool.fetchrow(
+        "SELECT payload FROM audit_log WHERE action='stop_skipped_flat'")
+    assert audit_row is not None
+    assert json.loads(audit_row["payload"])["live_stop_cancelled"] is True
+
+
+async def test_market_ioc_is_priced_to_cross_a_book_away_from_the_mark(pool):
+    """Two live failures: an IOC priced at the (mainnet) gate mark never crossed the
+    testnet book. It is priced at the best ask/bid +- 10 bps now, still capped by
+    the gated notional."""
+    # buy: best ask 1% above the mark -> the IOC must bid above the ask
+    _run_id, intent = await seed_run(pool, notional="500", price="100")
+    venue = FakeVenue(book={"buy": Decimal("101"), "sell": Decimal("99")})
+    res = await execute_approved(pool, intent.intent_id, venue=venue)
+    assert res.state == "filled"
+    sent = venue.submits[0]
+    assert sent.price > Decimal("101")                       # crosses the ask
+    assert sent.size * sent.price <= intent.notional_usd     # ceiling still holds
+    assert sent.tif == "Ioc"
+
+    # sell: best bid 1% below the mark -> the IOC must offer below the bid
+    _rid, sell = await seed_run(pool, side="sell", notional="500", price="100")
+    venue2 = FakeVenue(book={"buy": Decimal("101"), "sell": Decimal("99")})
+    res2 = await execute_approved(pool, sell.intent_id, venue=venue2)
+    assert res2.state == "filled"
+    sent2 = venue2.submits[0]
+    # at or below the best bid (the coarse sig-fig tick can land ON the bid)
+    assert sent2.price <= Decimal("99")
+    assert sent2.size * sent2.price <= sell.notional_usd
+
+
+async def test_hyperliquid_venue_best_price_reads_its_own_book():
+    info = FakeInfo(MASTER_AND_AGENT, book={"levels": [[{"px": "99.5", "sz": "1"}],
+                                                       [{"px": "100.5", "sz": "1"}]]})
+    v = _hl_venue(info)
+    assert await v.best_price("BTC", "buy") == Decimal("100.5")   # asks for a buy
+    assert await v.best_price("BTC", "sell") == Decimal("99.5")   # bids for a sell
+    assert info.calls[-1] == ("/info", {"type": "l2Book", "coin": "BTC"})
+    # an empty book is None, never a guess
+    assert await _hl_venue(FakeInfo(MASTER_AND_AGENT)).best_price(
+        "BTC", "buy") is None
+
+
+async def test_recovery_never_expires_a_filled_row(pool):
+    """`filled -> expired` is operator-only. A lookup that answers "nothing" for a
+    filled row defers; expiring it would undo the fill and free a cloid for a
+    SECOND entry."""
+    _run_id, intent = await seed_run(pool)
+    res = await execute_approved(pool, intent.intent_id, venue=FakeVenue())
+    assert res.state == "filled"
+    row = await pool.fetchrow(
+        "SELECT intent_id, run_id, cloid, attempt FROM orders WHERE id=$1", res.order_id)
+
+    out = await exec_runner._recover(pool, FakeVenue(), res.order_id, row["cloid"],
+                                     NET, row["run_id"], row["intent_id"],
+                                     TimeoutError(), expire_when_absent=True)
+    assert out.status == "deferred" and out.state == "filled"
+    assert await pool.fetchval("SELECT state FROM orders WHERE id=$1",
+                               res.order_id) == "filled"
+    assert await pool.fetchval("SELECT count(*) FROM audit_log "
+                               "WHERE action='exec_expired'") == 0
+    assert await pool.fetchval(
+        "SELECT count(*) FROM order_events WHERE reason='recover_deferred'") == 1
+    assert await pool.fetchval("SELECT count(*) FROM orders WHERE order_role='entry'") == 1
+
+    # the mirror case still works: a SUBMITTED row with no venue trace expires
+    _rid, second = await seed_run(pool, with_ticket=False, notional="200")
+    await pool.execute(
+        "INSERT INTO approvals (intent_id, run_id, status) VALUES ($1,$2,'approved')",
+        second.intent_id, second.run_id)
+    expired = await execute_approved(pool, second.intent_id,
+                                     venue=FakeVenue(timeout=True))
+    assert expired.state == "expired"
+
+
+async def test_ensure_stop_replaces_a_local_stop_the_venue_does_not_hold(pool):
+    """A non-terminal stop row is a claim. `ensure_stop` checks open_orders; absent
+    -> cancel the stale row and place a real one (a new attempt/cloid)."""
+    _run_id, intent = await seed_run(pool, notional="500", price="100",
+                                     stop_loss=Decimal("98"))
+    first = await execute_approved(pool, intent.intent_id, venue=FakeVenue())
+    assert first.state == "filled"
+    stale = await pool.fetchrow(
+        """SELECT id, cloid, state FROM orders WHERE parent_order_id=$1
+            AND order_role='stop' AND state <> ALL($2::text[])""",
+        first.order_id, sorted(om.TERMINAL))
+    assert stale["state"] == "acknowledged"
+
+    venue = FakeVenue(verify_ack=True, open_orders=[])   # the venue holds no stop
+    out = await exec_runner.ensure_stop(pool, first.order_id, venue=venue)
+    assert out["created"] is True and out["state"] == "acknowledged"
+    assert out["cloid"] != stale["cloid"]                # a new attempt/cloid
+    assert len(venue.submits) == 1 and venue.submits[0].trigger_price == Decimal("98")
+    assert await pool.fetchval("SELECT state FROM orders WHERE id=$1",
+                               stale["id"]) == "cancelled"
+    assert await pool.fetchval("SELECT count(*) FROM audit_log "
+                               "WHERE action='stop_missing_on_venue'") == 1
+
+    # the venue now holds it: a second call reports it, sends nothing
+    new_row = await pool.fetchrow("SELECT cloid, venue_oid FROM orders WHERE id=$1",
+                                  out["stop_order_id"])
+    held = FakeVenue(verify_ack=True, open_orders=[{"cloid": new_row["cloid"],
+                                                    "oid": new_row["venue_oid"]}])
+    again = await exec_runner.ensure_stop(pool, first.order_id, venue=held)
+    assert again["created"] is False and held.submits == []
+
+
+async def test_ensure_stop_refuses_a_flat_position(pool):
+    _run_id, intent = await seed_run(pool, notional="500", price="100",
+                                     stop_loss=Decimal("98"))
+    first = await execute_approved(pool, intent.intent_id, venue=FakeVenue())
+    await pool.execute(
+        "UPDATE positions SET size=0 WHERE network=$1 AND symbol='BTC'", NET)
+    with pytest.raises(exec_runner.ExecRefused, match="flat"):
+        await exec_runner.ensure_stop(pool, first.order_id, venue=FakeVenue())
+
+
+async def test_reconcile_reports_a_filled_entry_whose_stop_is_not_on_the_venue(
+        pool, monkeypatch):
+    """A filled entry whose protective stop is absent from the venue's open orders
+    is `unprotected` in the report — report only, nothing is written."""
+    monkeypatch.setattr(settings, "network", "testnet")
+
+    class TestnetVenue(FakeVenue):
+        network = "testnet"
+
+    _run_id, intent = await seed_run(pool, notional="500", price="100",
+                                     stop_loss=Decimal("98"), network="testnet")
+    first = await execute_approved(pool, intent.intent_id,
+                                   venue=TestnetVenue(venue_fills=[
+                                       {"tid": "u1", "px": "100", "sz": "5", "fee": "0.3"}]))
+    assert first.state == "filled"
+    stop = await pool.fetchrow(
+        """SELECT cloid, venue_oid FROM orders WHERE parent_order_id=$1
+            AND order_role='stop' AND state <> ALL($2::text[])""",
+        first.order_id, sorted(om.TERMINAL))
+
+    empty = TestnetVenue(verify_ack=True, open_orders=[])
+    diffs = (await rec.reconcile(pool, "testnet", venue=empty))["diffs"]
+    assert [u["order_id"] for u in diffs["unprotected"]] == [str(first.order_id)]
+    # report only: the local stop row is untouched
+    assert await pool.fetchval("SELECT state FROM orders WHERE parent_order_id=$1 "
+                               "AND order_role='stop'", first.order_id) == "acknowledged"
+
+    held = TestnetVenue(verify_ack=True,
+                        open_orders=[{"cloid": stop["cloid"], "oid": stop["venue_oid"]}])
+    diffs = (await rec.reconcile(pool, "testnet", venue=held))["diffs"]
+    assert diffs["unprotected"] == []
+
+
+async def test_kill_cancel_pass_survives_a_duplicate_stop_insert(pool, monkeypatch):
+    """A uniqueness race on the replacement stop used to abort the whole kill pass,
+    leaving the rest of the book live."""
+    _run_id, intent = await seed_run(pool, with_ticket=False, notional="500")
+    await pool.execute(
+        "INSERT INTO approvals (intent_id, run_id, status) VALUES ($1,$2,'approved')",
+        intent.intent_id, intent.run_id)
+    first = await execute_approved(pool, intent.intent_id,
+                                  venue=FakeVenue(fill_size=Decimal("2")))
+    assert first.state == "partially_filled"
+
+    real_insert = om.insert_order
+
+    async def duplicate_stop(conn, **kw):
+        if kw.get("order_role") == "stop" and kw.get("attempt", 0) >= 1:
+            raise om.DuplicateOrder("simulated stop uniqueness race")
+        return await real_insert(conn, **kw)
+
+    monkeypatch.setattr(om, "insert_order", duplicate_stop)
+    venue = FakeVenue(venue_status="open",
+                      venue_fills=[{"tid": "k1", "px": "100", "sz": "2", "fee": "0.1"},
+                                   {"tid": "k2", "px": "100", "sz": "1", "fee": "0.1"}])
+    monkeypatch.setattr(rec, "build_venue", lambda *a, **k: venue)
+    report = await kill.engage(pool, NET, actor="operator", reason="halt",
+                               cancel_apply=True)
+
+    entry = await pool.fetchrow("SELECT state, filled_size FROM orders WHERE id=$1",
+                                first.order_id)
+    assert entry["state"] == "cancelled"                    # the pass completed
+    assert Decimal(entry["filled_size"]) == 3
+    assert report["failed"] == []                           # nothing aborted the pass
+    # the duplicate is recorded rather than raised out of the pass
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='stop_place_failed' AND "
+        "payload->>'reason' LIKE 'duplicate%'") >= 1
+
+
+async def test_recover_covers_every_non_terminal_order(pool):
+    from app.exec.recover import recover_orders
+
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO orders (intent_id, network, venue, symbol, side, order_type,
+                                   tif, size, cloid, state, order_role)
+               VALUES
+                 (gen_random_uuid(),'testnet','hyperliquid','BTC','buy','limit','Gtc',
+                  1,'0xrec1','submitted','entry'),
+                 (gen_random_uuid(),'testnet','hyperliquid','ETH','buy','limit','Gtc',
+                  2,'0xrec2','acknowledged','entry'),
+                 (gen_random_uuid(),'testnet','hyperliquid','SOL','buy','limit','Gtc',
+                  3,'0xrec3','filled','entry')""")
+
+    out = await recover_orders(pool, "testnet", venue=FakeVenue(venue_has_order=True))
+    assert {r["cloid"] for r in out} == {"0xrec1", "0xrec2"}   # the filled row skipped
+    assert all(r["state_after"] == "acknowledged" for r in out)
+    assert await pool.fetchval("SELECT count(*) FROM orders WHERE state='acknowledged'"
+                               ) == 2
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='fills_ingested'") >= 2

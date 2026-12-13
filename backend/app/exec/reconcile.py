@@ -54,6 +54,18 @@ async def _venue_open(venue: Venue) -> dict[str, dict]:
     return out
 
 
+async def venue_open_keys(venue: Venue) -> set[str]:
+    """Every cloid AND oid the venue currently holds open (string form), so a local
+    row can be matched by either identity it recorded."""
+    keys: set[str] = set()
+    for o in await venue.open_orders():
+        if o.get("cloid"):
+            keys.add(str(o["cloid"]))
+        if o.get("oid") is not None:
+            keys.add(str(o["oid"]))
+    return keys
+
+
 async def _venue_positions(venue: Venue) -> dict[str, dict]:
     """Venue positions keyed by symbol, size as Decimal. Zero-size rows are kept
     here (a venue may report a flat position) and filtered by the callers."""
@@ -136,6 +148,34 @@ def _position_diffs(local: dict[str, Decimal], venue: dict[str, Decimal]) -> dic
     return out
 
 
+async def _unprotected(pool: asyncpg.Pool, network: str,
+                       held: set[str], position_sizes: dict[str, Decimal]) -> list[dict]:
+    """Filled entries whose protective stop is NOT on the venue. Report only.
+
+    A local stop row with a non-terminal state is a claim; the venue's open orders
+    are the fact. Same for an entry with no stop row at all (the live case: the
+    venue rejected the stop and nothing was re-placed). Only symbols with an open
+    position are considered — a closed position needs no protection.
+    """
+    open_pos = {s for s, sz in position_sizes.items() if sz != 0}
+    if not open_pos:
+        return []
+    entries = await pool.fetch(
+        """SELECT id, symbol, cloid, filled_size, stop_price FROM orders
+            WHERE network=$1 AND order_role='entry' AND state='filled'
+              AND stop_price IS NOT NULL AND filled_size > 0
+              AND symbol = ANY($2::text[])""", network, sorted(open_pos))
+    stops = await pool.fetch(
+        """SELECT parent_order_id, cloid, venue_oid FROM orders
+            WHERE network=$1 AND order_role='stop'
+              AND state <> ALL($2::text[])""", network, sorted(om.TERMINAL))
+    protected = {s["parent_order_id"] for s in stops
+                 if str(s["cloid"]) in held or str(s["venue_oid"]) in held}
+    return [{"order_id": str(e["id"]), "cloid": e["cloid"], "symbol": e["symbol"],
+             "filled_size": str(e["filled_size"]), "stop_price": str(e["stop_price"])}
+            for e in entries if e["id"] not in protected]
+
+
 async def reconcile(pool: asyncpg.Pool, network: str,
                     venue: Venue | None = None) -> dict:
     """Diff local vs venue for `network`, persist the report, return it."""
@@ -143,7 +183,7 @@ async def reconcile(pool: asyncpg.Pool, network: str,
     diffs: dict = {"local_only": [], "venue_only": [], "state_mismatch": [],
                    "size_mismatch": [], "position_mismatch": [],
                    "local_position_only": [], "venue_position_only": [],
-                   "fill_mismatch": []}
+                   "fill_mismatch": [], "unprotected": []}
     if network == "paper":
         # Paper state IS local state; there is no external ledger to diff against.
         diffs["note"] = "paper venue has no external state; nothing to reconcile"
@@ -181,8 +221,14 @@ async def reconcile(pool: asyncpg.Pool, network: str,
         # position survives (live: local BTC 0.00001 vs a flat venue).
         local_pos = {r["symbol"]: _dec(r["size"]) or Decimal(0) for r in await pool.fetch(
             "SELECT symbol, size FROM positions WHERE network=$1", network)}
-        diffs.update(_position_diffs(
-            local_pos, {s: p["size"] for s, p in (await _venue_positions(venue)).items()}))
+        venue_pos = {s: p["size"] for s, p in (await _venue_positions(venue)).items()}
+        diffs.update(_position_diffs(local_pos, venue_pos))
+        # A filled entry's protective stop is a venue fact, not a local row: report
+        # one that is missing (held = the venue's open cloids/oids). Paper has no
+        # external ledger, so it is exempt.
+        if getattr(venue, "verify_ack", False):
+            diffs["unprotected"] = await _unprotected(
+                pool, network, await venue_open_keys(venue), local_pos)
         # Fills are the third ledger: a fabricated ack aggregate can survive in
         # `filled_size` after orders and positions agree.
         venue_fills = await _venue_fills_by_key(venue)
@@ -293,13 +339,24 @@ async def cancel_open_orders(pool: asyncpg.Pool, network: str, *,
             if (row["order_role"] == "entry" and not row["reduce_only"]
                     and row["stop_price"] and Decimal(row["filled_size"] or 0) > 0):
                 holding.append(row["id"])
+        except om.DuplicateOrder as e:
+            # A stop (re)placement lost a uniqueness race. The order rows already
+            # hold the outcome, so the pass continues instead of dying mid-way and
+            # leaving the rest of the book uncancelled.
+            report["skipped"].append({"cloid": snap["cloid"], "reason": f"duplicate: {e}"})
         except (om.IllegalTransition, VenueError) as e:
             report["failed"].append({"cloid": snap["cloid"], "reason": str(e)})
     # A partially filled entry that has just been cancelled still leaves a position,
     # and this pass may have cancelled its stop: the reduce-only stop is re-placed to
-    # the size that actually filled, after every cancel has landed.
+    # the size that actually filled, after every cancel has landed. One stop's
+    # failure must not abort the others (nor escape the kill that already engaged).
     for order_id in holding:
-        await _sync_stop(pool, venue, order_id, network=network, run_id=None, actor=actor)
+        try:
+            await _sync_stop(pool, venue, order_id, network=network, run_id=None,
+                             actor=actor)
+        except (om.DuplicateOrder, om.IllegalTransition, VenueError) as e:
+            report["failed"].append({"order_id": str(order_id),
+                                     "reason": f"stop resync: {type(e).__name__}: {e}"})
     await venue.aclose()
     async with pool.acquire() as conn:
         await audit(conn, actor=actor, actor_type="operator", action="kill_cancel_pass",

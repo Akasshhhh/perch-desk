@@ -43,7 +43,7 @@ from app.exec.hyperliquid import RoundError, check_min_notional, parse_order_sta
 from app.exec.hyperliquid import round_price as _rp
 from app.exec.hyperliquid import round_price_side as _rps
 from app.exec.hyperliquid import round_size as _rs
-from app.exec.reconcile import _dec  # one numeric normaliser for the venue's strings
+from app.exec.reconcile import _dec, venue_open_keys  # numeric normaliser, open-order keys
 from app.exec.venue import Venue, VenueAck, VenueError, VenueOrder, build_venue
 from app.risk import approvals
 from app.risk.audit import audit
@@ -222,9 +222,21 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
         return await _stop(reason=f"size rounds to zero at {sz_dec} decimals")
     if intent.order_type.value == "market":
         # The gated notional is the hard ceiling: no slippage wrapper. A market
-        # order goes out as an IOC limit at the gate's own mark, so the venue
-        # cannot fill it above the price the gate priced.
-        px = _rp(ref, sz_dec)
+        # order goes out as an IOC limit, priced to CROSS the book: the gate mark is
+        # a mainnet price, and the testnet book can sit 0.1-0.4% away, so an IOC at
+        # the mark expired unfilled twice live. Best ask/bid +- 10 bps, side-aware
+        # rounded (buy floors, sell ceils — never priced against us).
+        best = None
+        try:
+            best = await venue.best_price(intent.symbol, intent.side.value)
+        except Exception:  # noqa: BLE001 — no book is not a reason to skip the order
+            log.exception("book lookup failed for %s; pricing at the gate mark",
+                          intent.symbol)
+        if best is None or best <= 0:
+            px = _rp(ref, sz_dec)
+        else:
+            slip = Decimal("1.001") if intent.side.value == "buy" else Decimal("0.999")
+            px = _rps(Decimal(best) * slip, sz_dec, side=intent.side.value)
         tif = "Ioc"
     else:
         # Side-aware at the venue boundary: a buy limit floors (never pay above the
@@ -442,9 +454,14 @@ async def _absorb(pool: asyncpg.Pool, order_id: UUID, *, venue: Venue, network: 
                                  f"{row['state']}, cloid {row['cloid']} still reusable")
 
     if vstatus is None and not fill_rows:
-        if not expire_when_absent:
+        # Only a SUBMITTED row (never acknowledged, never filled) may be expired by
+        # a lookup that provably saw nothing: expiring a `filled` row undoes a real
+        # fill and frees its cloid, so the retry would send a SECOND entry. That edge
+        # belongs to the operator (`reconcile.resolve_order`), never to recovery.
+        if not expire_when_absent or row["state"] != "submitted":
             return ExecResult(status="noop", order_id=order_id, state=row["state"],
-                              reason="venue reports nothing for this cloid")
+                              reason=f"venue reports nothing for this cloid; row is "
+                                     f"{row['state']}, not expired by recovery")
         await om.transition(pool, order_id, "expired",
                             reason="submit_timeout_no_venue_order",
                             payload={"venue_status": status})
@@ -702,6 +719,7 @@ class StopOutcome:
     size: Decimal | None = None
     trigger_price: Decimal | None = None
     ack: VenueAck | None = None
+    flat: bool = False      # the position is already flat: no stop belongs here
 
 
 async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
@@ -721,7 +739,8 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
     either rests a venue order or records why it could not.
     """
     parent = await pool.fetchrow(
-        """SELECT id, run_id, intent_id, symbol, side, stop_price, reduce_only, filled_size
+        """SELECT id, run_id, intent_id, network, symbol, side, stop_price, reduce_only,
+                  filled_size
              FROM orders WHERE id=$1""", parent_id)
     if parent is None or parent["reduce_only"] or not parent["stop_price"]:
         return None
@@ -742,6 +761,40 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
             WHERE parent_order_id=$1 AND order_role='stop'
               AND state <> ALL($2::text[]) ORDER BY created_at DESC LIMIT 1""",
         parent_id, sorted(om.TERMINAL))
+
+    # A stop protects a POSITION. A filled entry whose position is already flat — a
+    # deferred fill ingested after the desk closed/flattened — must not rest a
+    # reduce-only order with nothing to reduce. Record why, and take any live stop
+    # down rather than leave an orphan on the venue.
+    position = await pool.fetchval(
+        "SELECT coalesce(size, 0) FROM positions WHERE network=$1 AND symbol=$2",
+        parent["network"], parent["symbol"])
+    if Decimal(position or 0) == 0:
+        cancelled = False
+        if live is not None:
+            try:
+                cancelled = await venue.cancel(live["cloid"], parent["symbol"])
+            except (TimeoutError, OSError, VenueError):
+                log.exception("stop cancel failed for %s", live["cloid"])
+            if cancelled:
+                await om.transition(pool, live["id"], "cancelled", reason="position_flat",
+                                    payload={"symbol": parent["symbol"],
+                                             "stop_price": str(stop_px)})
+        async with pool.acquire() as conn:
+            await audit(conn, actor=actor, actor_type="system",
+                        action="stop_skipped_flat", network=network, run_id=run_id,
+                        order_id=live["id"] if live is not None else parent_id,
+                        payload={"parent_order_id": str(parent_id),
+                                 "symbol": parent["symbol"],
+                                 "filled_size": str(filled),
+                                 "live_stop_cancelled": cancelled,
+                                 "reason": "local position is flat; a stop would protect "
+                                           "nothing"})
+        return StopOutcome(order_id=live["id"] if live is not None else None,
+                           state="cancelled" if cancelled else
+                           (live["state"] if live is not None else None),
+                           size=Decimal(0), trigger_price=stop_px, flat=True)
+
     if live is not None and Decimal(live["size"]) == filled:
         return StopOutcome(order_id=live["id"], state=live["state"],
                            size=Decimal(live["size"]),
@@ -787,12 +840,36 @@ async def _sync_stop(pool: asyncpg.Pool, venue: Venue, parent_id: UUID, *,
     # long's sell stop ceils, so the exit fires no later than the intent asked.
     stop_px_rounded = _rps(stop_px, sz_dec, side=stop_side)
     async with pool.acquire() as conn:
-        stop_id = await om.insert_order(
-            conn, intent_id=parent["intent_id"], run_id=run_id, network=network,
-            symbol=parent["symbol"], side=stop_side, order_type="market", tif="Gtc",
-            size=filled, price=stop_px_rounded, leverage=None, stop_price=stop_px,
-            take_profit=None, reduce_only=True, cloid=cloid, gate_verdict_id=None,
-            mark_ts=None, order_role="stop", parent_order_id=parent_id, attempt=attempt)
+        try:
+            stop_id = await om.insert_order(
+                conn, intent_id=parent["intent_id"], run_id=run_id, network=network,
+                symbol=parent["symbol"], side=stop_side, order_type="market", tif="Gtc",
+                size=filled, price=stop_px_rounded, leverage=None, stop_price=stop_px,
+                take_profit=None, reduce_only=True, cloid=cloid, gate_verdict_id=None,
+                mark_ts=None, order_role="stop", parent_order_id=parent_id, attempt=attempt)
+        except om.DuplicateOrder:
+            # A concurrent path (an ingest, the kill pass) already inserted this
+            # stop attempt. Report the row that exists; when nothing live is left the
+            # duplicate is recorded and this returns "no stop placed" — a kill cancel
+            # pass once died here, aborting every cancel behind it.
+            existing = await pool.fetchrow(
+                """SELECT id, size, price, state FROM orders
+                    WHERE parent_order_id=$1 AND order_role='stop'
+                      AND state <> ALL($2::text[]) ORDER BY created_at DESC LIMIT 1""",
+                parent_id, sorted(om.TERMINAL))
+            if existing is not None:
+                return StopOutcome(order_id=existing["id"], state=existing["state"],
+                                   size=Decimal(existing["size"]),
+                                   trigger_price=Decimal(existing["price"])
+                                   if existing["price"] is not None else None)
+            async with pool.acquire() as conn:
+                await audit(conn, actor=actor, actor_type="system",
+                            action="stop_place_failed", network=network, run_id=run_id,
+                            order_id=parent_id,
+                            payload={"parent_order_id": str(parent_id), "cloid": cloid,
+                                     "reason": "duplicate stop cloid; another path won"})
+            return StopOutcome(order_id=None, size=filled,
+                               trigger_price=stop_px_rounded)
     await om.transition(pool, stop_id, "checked", reason="stop_attach",
                         payload={"size": str(filled)})
     await om.transition(pool, stop_id, "submitted", reason="stop_submit")
@@ -897,8 +974,38 @@ async def ensure_stop(pool: asyncpg.Pool, order_id: UUID, *, venue: Venue,
 
     stop = await _sync_stop(pool, venue, order_id, network=network,
                             run_id=row["run_id"], actor=actor)
+    if stop is not None and stop.flat:
+        raise ExecRefused(f"the {row['symbol']} position is flat: no stop belongs here "
+                          f"(any live stop was cancelled)")
     if stop is None or stop.order_id is None:
         raise ExecRefused(f"no stop was placed for {order_id} (nothing filled)")
+
+    # A non-terminal local stop row is only a CLAIM about the venue. A stop the
+    # venue no longer holds protects nothing, so it is cancelled locally and a real
+    # one is placed — exactly the class of lie `--ensure-stop` exists to repair.
+    if not stop.created and venue.verify_ack:
+        stop_row = await pool.fetchrow(
+            "SELECT cloid, venue_oid FROM orders WHERE id=$1", stop.order_id)
+        held = await venue_open_keys(venue)
+        if (stop_row["cloid"] not in held
+                and str(stop_row["venue_oid"]) not in held):
+            await om.transition(
+                pool, stop.order_id, "cancelled", reason="stop_missing_on_venue",
+                payload={"cloid": stop_row["cloid"], "venue_oid": stop_row["venue_oid"]},
+                audit_entry={"actor": actor, "actor_type": "operator",
+                             "action": "stop_missing_on_venue", "network": network,
+                             "run_id": row["run_id"], "order_id": stop.order_id,
+                             "payload": {"parent_order_id": str(order_id),
+                                         "cloid": stop_row["cloid"],
+                                         "venue_oid": stop_row["venue_oid"],
+                                         "note": "local row claimed a stop the venue does "
+                                                 "not hold; re-placing"}})
+            stop = await _sync_stop(pool, venue, order_id, network=network,
+                                    run_id=row["run_id"], actor=actor)
+            if stop is None or stop.order_id is None or stop.flat:
+                raise ExecRefused(f"no stop could be placed for {order_id} after the "
+                                  f"venue showed none")
+
     stop_row = await pool.fetchrow(
         """SELECT id, cloid, state, size, price, venue_oid, reject_reason, attempt
              FROM orders WHERE id=$1""", stop.order_id)
