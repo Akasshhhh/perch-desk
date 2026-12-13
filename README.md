@@ -256,7 +256,7 @@ STATE.md               live project state, evidence, known gaps
   separate audited operator action.
 
 More: [DECISIONS.md](DECISIONS.md) includes the architecture, the chop-score definition, the
-mainnet-unlock checklist, and a 12-row **live integration log** of real venue bugs found and
+mainnet-unlock checklist, and a 13-row **live integration log** of real venue bugs found and
 fixed during testing.
 
 ---
