@@ -449,3 +449,14 @@ components, writes go through one allow-listed handler that adds
 Auth: cookie required; a missing/failed cookie is 401 and no upstream call is
 made. `middleware.ts` redirects page loads without a cookie to `/login`
 (presence check only — the HMAC is verified in the handlers).
+
+The cookie is `httpOnly` + `SameSite=strict` and is an HMAC of the operator
+password keyed by `APP_SECRET`; with either `OPERATOR_PASSWORD` or `APP_SECRET`
+unset, no session can be minted (the login route answers 503). Every
+state-changing route (login + `/api/actions/*`) refuses a request whose
+`Origin`/`Referer` host is not this host with 403, and the login route throttles
+per client IP (10/min → 429). A request with neither header (curl, probe) is
+allowed because it carries no cookie.
+
+`/api/data-health` is read by the server component on Desk and History (no write
+proxy); stale/gap rows render as a `STALE` / `GAP` banner plus a per-channel table.

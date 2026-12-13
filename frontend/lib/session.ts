@@ -14,10 +14,11 @@ export const SESSION_MAX_AGE = 60 * 60 * 8; // one operator shift
 
 export function sessionToken(): string | null {
   const password = process.env.OPERATOR_PASSWORD;
-  if (!password) return null; // no operator password configured: no sessions
-  return createHmac("sha256", process.env.APP_SECRET ?? "")
-    .update(`c5-session:${password}`)
-    .digest("hex");
+  const secret = process.env.APP_SECRET;
+  // Fail closed on either unset: no password means no operator, and an empty
+  // HMAC key is a public key — anyone could mint the cookie.
+  if (!password || !secret) return null;
+  return createHmac("sha256", secret).update(`c5-session:${password}`).digest("hex");
 }
 
 export function isSession(value: string | undefined | null): boolean {
