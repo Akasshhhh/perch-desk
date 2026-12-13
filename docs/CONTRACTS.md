@@ -219,9 +219,15 @@ Execution invariants:
   cloid) is persisted **before** any venue call; a timeout looks the cloid up on
   the venue and never resubmits. `attempt` increments only after a terminal
   venue state.
+* An order row's `order_role` is the intent's: `reduce_only=True` -> `close`, else
+  `entry`; a protective stop is `stop`. The role feeds the cloid seed and the
+  attempt lookup, so a close and an entry on one intent never share a cloid.
 * `UNIQUE (network, intent_id) WHERE order_role='entry' AND state NOT IN
   ('cancelled','rejected','expired')` — at most one live ENTRY order per intent,
-  enforced by the database, so a double approve or a restart race loses there.
+  enforced by the database, so a double approve or a restart race loses there. A
+  `close` row is not covered by it (a close is guarded by the approval claim and
+  its own `(network, cloid)` uniqueness); a live close never occupies the entry
+  slot.
 * Stops are their own `orders` row (`order_role='stop'`, `parent_order_id`, own
   cloid) and rest on the venue as reduce-only trigger orders. The trigger price is
   rounded to the venue's tick at the adapter boundary (`sz_decimals`) or the submit
