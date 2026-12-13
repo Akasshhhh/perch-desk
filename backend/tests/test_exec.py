@@ -1927,6 +1927,48 @@ async def test_a_close_all_sends_the_whole_position_not_a_shaved_fraction(pool):
         "SELECT size FROM positions WHERE network=$1 AND symbol='ETH'", NET) == 0
 
 
+async def test_a_partial_cut_is_sized_from_the_position_fraction_not_the_mark(pool):
+    """Live: a 0.38 partial cut went out as 0.18 because it was sized
+    `floor(notional / gate_mark)` and the gate mark had drifted above the position's
+    own mark. A cut is `floor(abs(pos) * fraction)` — dimensionless against the
+    position mark the notional came from — so no lot is shaved."""
+    await pool.execute(
+        """INSERT INTO positions (network, symbol, size, entry_price, mark_price)
+           VALUES ($1,'SOL',0.38,150,150)""", NET)
+    _run_id, intent = await seed_run(pool, symbol="SOL", notional="28.50", side="sell",
+                                     reduce_only=True, price="156")   # +4% drift
+    venue = FakeVenue(sz_decimals=2, no_price=True)
+    res = await execute_approved(pool, intent.intent_id, venue=venue)
+    assert res.status == "executed", res.reason
+    assert venue.submits[0].size == Decimal("0.19")      # not floor(28.50 / 156) = 0.18
+    assert await pool.fetchval(
+        "SELECT size FROM positions WHERE network=$1 AND symbol='SOL'", NET) == Decimal("0.19")
+
+    await pool.execute(
+        """INSERT INTO positions (network, symbol, size, entry_price, mark_price)
+           VALUES ($1,'BTC',0.00103,48000,48000)""", NET)
+    _rid, btc = await seed_run(pool, symbol="BTC", notional="24.72", side="sell",
+                               reduce_only=True, price="48600")      # +1.25% drift
+    venue = FakeVenue(sz_decimals=5, no_price=True)
+    res = await execute_approved(pool, btc.intent_id, venue=venue)
+    assert res.status == "executed", res.reason
+    assert venue.submits[0].size == Decimal("0.00051")   # not floor(24.72 / 48600)
+
+
+async def test_a_close_all_is_still_the_whole_position_at_a_drifted_mark(pool):
+    await pool.execute(
+        """INSERT INTO positions (network, symbol, size, entry_price, mark_price)
+           VALUES ($1,'SOL',0.38,150,150)""", NET)
+    _run_id, intent = await seed_run(pool, symbol="SOL", notional="59.28", side="sell",
+                                     reduce_only=True, price="156")
+    venue = FakeVenue(sz_decimals=2, no_price=True)
+    res = await execute_approved(pool, intent.intent_id, venue=venue)
+    assert res.status == "executed", res.reason
+    assert venue.submits[0].size == Decimal("0.38")
+    assert await pool.fetchval(
+        "SELECT size FROM positions WHERE network=$1 AND symbol='SOL'", NET) == 0
+
+
 async def test_two_half_cuts_then_a_close_all_leaves_no_lot_behind(pool):
     """The live sequence: 0.0161 -> 0.0081 -> 0.0041, and the last close sat below the
     venue minimum (so the gate and the executor both refused it). Each step is the

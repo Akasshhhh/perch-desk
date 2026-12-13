@@ -233,19 +233,22 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
 
     sz_dec = await venue.sz_decimals(intent.symbol)
     size = _rs(intent.notional_usd / ref, sz_dec)
-    # A close sizes from the POSITION, never from a cents-rounded notional: the live
-    # dust was 2x floor(0.0161 / 2) = 0.0160, leaving 0.0001 that the gate then
-    # refused. `close_all` means the intent covers the whole position at the
-    # position's OWN mark (the price the card was cut at), so a drifted gate mark
-    # cannot shave a lot off a flatten; anything less sends the requested slice.
+    # A close sizes from the POSITION and the FRACTION of it the intent asks for,
+    # never from a cents-rounded notional at a drifted mark: the live dust was
+    # 2x floor(0.0161 / 2) = 0.0160 leaving 0.0001, and a gate mark 0.7% above the
+    # position's own mark shaved a whole lot from a half cut (0.18 for 0.19). The
+    # fraction is dimensionless against the position's OWN mark (the price the
+    # notional came from), so `floor(abs(pos) * fraction)` sends the slice asked for.
     close_all = False
     pos_floor = Decimal(0)
     if intent.reduce_only:
         pos, pos_mark = await _position_terms(pool, network, intent.symbol)
         pos_floor = _rs(pos, sz_dec)
         if pos_floor > 0:
-            close_all = pos_mark is not None and intent.notional_usd >= pos * pos_mark
-            size = pos_floor if close_all else min(size, pos_floor)
+            px_ref = pos_mark or ref
+            frac = min(Decimal(1), intent.notional_usd / (pos * px_ref))
+            close_all = frac >= 1
+            size = pos_floor if close_all else min(_rs(pos * frac, sz_dec), pos_floor)
     if size <= 0:
         return await _stop(reason=f"size rounds to zero at {sz_dec} decimals")
     if intent.order_type.value == "market":
@@ -273,14 +276,15 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
         px = _rps(Decimal(intent.limit_price or ref), sz_dec, side=intent.side.value)
         tif = intent.time_in_force.value
     notional = size * px
-    if notional > intent.notional_usd and not close_all:
+    if notional > intent.notional_usd and not intent.reduce_only:
         # Venue tick rounding pushed the price up: shrink the size, never grow it.
-        # A reduce-only close is exempt: its size is already capped at the position,
-        # so it cannot add exposure and the drift cannot be a risk increase — the
-        # position is the ceiling. Shrinking a flatten is how dust is born.
+        # A reduce-only order is exempt: its size is already capped at the position,
+        # so it cannot add exposure and this drift cannot be a risk increase — the
+        # position is the ceiling. Shrinking a cut is how dust is born (the book
+        # price sits ±10 bps from the gate mark, which was a whole lot off 0.19).
         size = _rs(intent.notional_usd / px, sz_dec)
         notional = size * px
-    if size <= 0 or (notional > intent.notional_usd and not close_all):
+    if size <= 0 or (notional > intent.notional_usd and not intent.reduce_only):
         return await _stop(reason=f"gated_notional_ceiling: {notional} > "
                                   f"{intent.notional_usd} at {px}")
     try:
