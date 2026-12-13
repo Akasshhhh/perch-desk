@@ -36,18 +36,33 @@ def hour_trunc(dt: datetime) -> datetime:
 
 
 async def gather_data(pool: asyncpg.Pool, symbol: str, as_of: datetime,
-                      chop_json: dict) -> dict:
-    """Every read goes through app/tools with the run's as_of — no look-ahead."""
+                      chop_json: dict, network: str | None = None) -> dict:
+    """Every read goes through app/tools with the run's as_of — no look-ahead.
+
+    Candles/funding/OI stay MAINNET context in every mode, but `target_mark` is the
+    mark of the network the order targets, and the trader's price levels are grounded
+    on it: a stop derived from a mainnet close sits where the testnet book never
+    traded (live: a 1% stop fired on placement). testnet/mainnet `latest_close` IS
+    the target mark; paper keeps the candle close (the paper venue fills on marks).
+    """
+    network = network or settings.network
     candles = await tools.candles(pool, symbol, as_of=as_of, limit=48)
+    target = await tools.latest_mark(pool, symbol, as_of=as_of, network=network)
     memory = await persist.pm_memory(pool, symbol)
+    if network in ("testnet", "mainnet") and target is not None:
+        latest_close = target["mark_price"]
+    else:
+        latest_close = candles[-1]["close"] if candles else None
     return {
+        "network": network,
+        "target_mark": target,
         "candles": candles,
         "funding": await tools.funding(pool, symbol, as_of=as_of, limit=48),
         "oi": await tools.open_interest(pool, symbol, as_of=as_of, limit=24),
         "marks": await tools.mark_prices(pool, symbol, as_of=as_of, limit=12),
         "news": await tools.news(pool, as_of=as_of, symbols=[symbol], limit=10),
         "chop": chop_json,
-        "latest_close": candles[-1]["close"] if candles else None,
+        "latest_close": latest_close,
         "memory": memory,
     }
 
@@ -77,11 +92,18 @@ async def run_one(pool: asyncpg.Pool, symbol: str, as_of: datetime,
     pm_action: str | None = None
     gate_verdict: str | None = None
     try:
+        # Ground the run on the TARGET network's marks up front (public /info, no
+        # keys) so the gate checks what this run saw, not whatever a manual
+        # `make testnet-data` last left behind. Paper uses the mainnet marks.
+        if settings.network in ("testnet", "mainnet"):
+            from app.market.network_marks import snapshot_safe
+
+            await snapshot_safe(pool, settings.network, [symbol], ts=as_of)
         chop = await chopscore.compute(pool, run_id, symbol, as_of)
         await persist.set_run_chop(pool, run_id, chop)
         data = await gather_data(pool, symbol, as_of, {
             "score": str(chop.score), "components": chop.components,
-            "formula_version": chop.formula_version})
+            "formula_version": chop.formula_version}, network=settings.network)
         graph = build_graph(pool, run_id, providers, budget)
         final = await graph.ainvoke(initial_state(symbol, as_of, data), {"recursion_limit": 50})
         intent = final["intent"]

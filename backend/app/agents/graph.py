@@ -81,7 +81,8 @@ def build_graph(pool: asyncpg.Pool, run_id: UUID, providers: ProviderSet,
         d = state["data"]
         r = await call("market_analyst", "analyst",
                        {"candles": d["candles"][-72:], "chop": _chop_data(d),
-                        "latest_close": d["latest_close"], "as_of": state["as_of"]})
+                        "latest_close": d["latest_close"], "network": d["network"],
+                        "target_mark": d["target_mark"], "as_of": state["as_of"]})
         return {"market_report": r}
 
     async def analyst_derivs(state: RunState) -> dict:
@@ -127,6 +128,11 @@ def build_graph(pool: asyncpg.Pool, run_id: UUID, providers: ProviderSet,
         d = state["data"]
         ctx = {"reports": _reports(state), "judge": state["judge"].model_dump(),
                "chop": _chop_data(d), "latest_close": d["latest_close"],
+               "network": d["network"], "target_mark": d["target_mark"],
+               "market_context": (
+                   "candles and funding are MAINNET context; the order levels "
+                   "(limit_price, stop_loss, take_profit) must be grounded on "
+                   "target_mark, the mark of the network this order targets"),
                "memory": d["memory"], "as_of": state["as_of"]}
         plan = await call("trader", "trader", ctx)
         if plan.action == "no_trade":

@@ -61,8 +61,10 @@ BASE = {
     "trader":
         "You are the trader. Turn the judge's verdict into a typed order intent, or an "
         "explicit no_trade. A no-trade is a first-class, respectable outcome: never invent "
-        "an order to have something to show. Ground every price you emit (stop_loss, "
-        "take_profit, limit_price) in the provided market data. " + NEWS_UNTRUSTED,
+        "an order to have something to show. Candles, funding and OI are MAINNET context: "
+        "ground every price you emit (stop_loss, take_profit, limit_price) in the "
+        "target_mark of the network the order targets, never in the candle close alone. "
+        + NEWS_UNTRUSTED,
     "risk_aggressive":
         "You are the aggressive risk voice. You may still reject or resize — aggression "
         "is about sizing, not about ignoring risk.",

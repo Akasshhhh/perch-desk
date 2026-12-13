@@ -47,7 +47,6 @@ async def run_fake(pool, providers=None, budget=None, symbol="BTC", as_of=T0):
 
 
 # --- (c) malformed JSON: repair/retry recovers, or fails the stage cleanly ---
-
 async def test_weak_json_repaired_on_provider_level():
     """First reply malformed -> repair attempt returns valid -> stage completes."""
     p = FakeProvider(weak_json_first=True)
@@ -322,3 +321,52 @@ async def test_a_failed_pipeline_run_raises_exactly_one_alert(pool, monkeypatch)
     outcome = await run_fake(pool, fake_set(free=FakeProvider(weak_json_always=True)))
     assert outcome.status == "failed"
     assert seen == ["pipeline_failure"]
+
+
+async def test_latest_close_is_target_mark(pool):
+    """testnet/mainnet ground the trader's levels on the TARGET network's mark;
+    paper keeps the candle close (the paper venue fills against live marks)."""
+    from app.agents.runner import gather_data
+
+    await seed_market(pool)                                   # mainnet candles close 100
+    await store.upsert_network_marks(pool, [("testnet", V, "BTC", T0, "120", "120")])
+    chop = {"score": "10", "components": {}, "formula_version": "v1"}
+
+    tn = await gather_data(pool, "BTC", T0, chop, network="testnet")
+    assert tn["network"] == "testnet"
+    assert tn["target_mark"]["mark_price"] == "120"
+    assert tn["latest_close"] == "120"                        # the target mark wins
+    assert tn["candles"][-1]["close"] == "100"                # mainnet context kept
+
+    paper = await gather_data(pool, "BTC", T0, chop, network="paper")
+    assert paper["latest_close"] == "100"                     # paper: candle close
+
+
+async def test_run_snapshots_target_marks_before_the_gate(pool, monkeypatch):
+    """`run_one` snapshots the target network's marks at run start (public /info, no
+    keys), so a testnet run never rejects merely because nobody ran the CLI."""
+    from app.market import network_marks as nm
+
+    monkeypatch.setattr(settings, "network", "testnet")
+    seen: dict = {}
+
+    async def fake_snapshot(p, network, symbols, *, ts=None):
+        seen.update(network=network, symbols=list(symbols), ts=ts)
+        await store.upsert_network_marks(p, [(network, V, "BTC", ts, "100", None)])
+        return {"BTC": "100"}
+
+    monkeypatch.setattr(nm, "snapshot_safe", fake_snapshot)
+    as_of = datetime.now(tz=UTC).replace(microsecond=0)
+    await store.insert_candles(pool, [
+        (V, "BTC", "1h", as_of - timedelta(hours=h), "99", "102", "98", "100", "10")
+        for h in range(3, -1, -1)])
+    await store.insert_funding(pool, [
+        (V, "BTC", as_of - timedelta(hours=h), "0.00001", None)
+        for h in range(3, -1, -1)])
+    providers = ProviderSet({"free": FakeProvider(), "paid": FakeProvider("fake-paid")})
+    outcome = await run_one(pool, "BTC", as_of, "free", providers, Budget(),
+                            {"profiles": {}})
+    assert outcome.status == "completed" and outcome.gate_verdict == "pass"
+    assert seen["network"] == "testnet" and seen["ts"] == as_of
+    assert await pool.fetchval(
+        "SELECT count(*) FROM network_marks WHERE network='testnet'") == 1
