@@ -53,7 +53,7 @@ async def _ensure_test_db() -> None:
 
 
 TRUNCATE = """TRUNCATE candles, funding_rates, open_interest, mark_prices,
-       orderbook_snapshots, news_items, data_health, backfill_state,
+       network_marks, orderbook_snapshots, news_items, data_health, backfill_state,
        runs, agent_outputs, chop_scores, decisions,
        gate_verdicts, audit_log, kill_switch, approvals, positions,
        orders, order_events, fills, latency_samples, reconciliations,

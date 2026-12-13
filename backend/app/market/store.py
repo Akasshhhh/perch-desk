@@ -74,6 +74,26 @@ async def insert_marks(pool: asyncpg.Pool, rows: list[tuple]) -> None:
         pool, "mark_prices", ["venue", "symbol", "ts", "mark_price", "oracle_price"], rows)
 
 
+async def upsert_network_marks(pool: asyncpg.Pool, rows: list[tuple]) -> None:
+    """Latest row per (network, symbol): a snapshot REPLACES the previous one.
+
+    rows: (network, venue, symbol, ts, mark_price, oracle_price). Not a history
+    table — the gate reads the newest target-network mark at or before as_of, and an
+    old testnet mark must not linger as a "fresh" candidate behind a new one.
+    """
+    if not rows:
+        return
+    sql = """INSERT INTO network_marks
+             (network, venue, symbol, ts, mark_price, oracle_price)
+             VALUES ($1,$2,$3,$4,$5,$6)
+             ON CONFLICT (network, symbol) DO UPDATE SET venue=EXCLUDED.venue,
+               ts=EXCLUDED.ts, mark_price=EXCLUDED.mark_price,
+               oracle_price=EXCLUDED.oracle_price, ingested_at=now()
+             WHERE EXCLUDED.ts >= network_marks.ts"""
+    async with pool.acquire() as conn:
+        await conn.executemany(sql, rows)
+
+
 async def insert_books(pool: asyncpg.Pool, rows: list[tuple]) -> None:
     if not rows:
         return

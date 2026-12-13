@@ -54,6 +54,24 @@ CREATE TABLE IF NOT EXISTS orderbook_snapshots (
     UNIQUE (venue, symbol, ts)
 );
 
+-- The mark of the NETWORK an order targets. `mark_prices` is public MAINNET data in
+-- every mode; a testnet order's price band, stop side and freshness must be checked
+-- against the testnet book (a mainnet mark 0.1-0.4% away mis-placed a stop that fired
+-- on placement live). One latest row per (network, symbol), upserted from that
+-- network's public `/info` — never a history table, and the mainnet market tables are
+-- untouched. Written by `python -m app.market.network_marks` / `make testnet-data`
+-- and by the pipeline at run start.
+CREATE TABLE IF NOT EXISTS network_marks (
+    network      text        NOT NULL,
+    venue        text        NOT NULL,
+    symbol       text        NOT NULL,
+    ts           timestamptz NOT NULL,
+    mark_price   numeric     NOT NULL,
+    oracle_price numeric,
+    ingested_at  timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (network, symbol)
+);
+
 CREATE TABLE IF NOT EXISTS news_items (
     id            uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
     source        text        NOT NULL,

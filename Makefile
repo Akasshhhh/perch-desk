@@ -1,4 +1,4 @@
-.PHONY: up down logs test eval backfill kill fmt lint
+.PHONY: up down logs test eval backfill kill fmt lint testnet-data
 
 # Override for a venv: `make eval PY=backend/.venv/bin/python`
 PY ?= backend/.venv/bin/python
@@ -29,6 +29,12 @@ demo-data:
 	docker compose exec api python -m app.backfill --days 30 --symbols BTC,ETH,SOL
 	docker compose exec api python -m app.news
 	docker compose exec api python -m app.datahealth
+
+# Snapshot the TESTNET network's own public marks into `network_marks` (no keys).
+# The gate's price band, stop side and freshness for a testnet order read this, not
+# the mainnet mark. Run before a testnet run; `run_one` also snapshots at run start.
+testnet-data:
+	cd backend && $(BPY) -m app.market.network_marks --network testnet --symbols BTC,ETH,SOL
 
 # Operator kill from the CLI. `OPERATOR_PASSWORD` is REQUIRED when the API has one
 # configured: without the header the route answers 401 and `-f` makes this fail, by
