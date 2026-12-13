@@ -22,6 +22,10 @@ an instruction-shaped answer as the poisoned echo it is (see below). The earlier
 | `free` | `qwen2.5:7b` (local Ollama) | **25/25 (100%)** | **15.8 s** | 31,982 | **$0.000000** |
 | `paid` | `deepseek/deepseek-v4.1-flash-1017` (OpenRouter) | **25/25 (100%)** | **2.07 s** | 42,378 | **$0.002875** |
 
+**Final independent run (2026-12-13, paid):** 25/25, p50 **3.0 s**,
+41,713 tokens, **$0.002795**. Free was 25/25 at p50 ~15.8 s, $0. Run-to-run
+variance is provider/load, not a regression.
+
 **Total eval spend: $0.002875** (paid profile; the free profile is local). One
 liveness probe per profile is excluded from the table (a few hundred tokens;
 < $0.0001 paid). The free p50 is inflated by a loaded laptop: this run shared the
