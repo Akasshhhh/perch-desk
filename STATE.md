@@ -22,10 +22,11 @@ Walk the demo script (docs/TOUR.md), then record the 5-8 minute video
 - [x] **C1 market data** — verified: 30d backfill BTC/ETH/SOL 720 candles + 720 funding each, rerun identical counts, 0 duplicate keys, max gap 1h; `pytest -q` 15 passed; `ruff check .` clean; live as-of-yesterday-12:00UTC query over candles/funding/news leaked 0 rows; WS smoke 9 subscriptions 0 errors; news 30 ingested, rerun 0 new.
 - [x] **C2 agent pipeline** — verified offline and live: `pytest -q` (pipeline suite) green; fake-provider BTC/ETH/SOL runs with 14 `agent_outputs` per run (per-stage model/tokens/cost). **Live 2026-12-12**: free BTC on `qwen2.5:7b` and paid BTC/ETH/SOL on `deepseek-v4.1-flash-1017` completed end-to-end (explicit `no_trade`; $0.0031–0.0039/paid run after cost correction). Chop v2 (term-clipped) replaced the saturated v1; `as_of` defaults to now for live runs. See `docs/TEST-REPORT-2026-12-12.md`.
 - [x] **C3 risk gate + kill switch** — verified: `pytest -q` **56 passed** (23 new), ruff clean; e2e fake run → intent → gate verdict pass 12/12 checks → approval `pending`; kill round trip with API **stopped**: engage → intent rejected `kill_switch: engaged for network paper`, no ticket → re-arm → next run passes; `UPDATE`/`DELETE` on `audit_log` raise (append-only trigger, re-proven live); mainnet config stricter on all 7 numeric keys + `locked: true`; operator `edit` to $999,999 re-gates → reject, ticket stays pending.
-- [x] **C4 execution (implementation + live testnet)** — verified: `pytest -q` **151 passed**, ruff clean; two independent SubQ reviews plus five live-discovered fix rounds. **Live testnet on master `0xf5fd…`/agent `0x5632…`**: entry 0.00103 BTC @ 48155 (oid `67017050220`, tid `315638913829913`), protective Stop Market trigger 47235 reduce-only (oid `67018716088`), leverage set 1x, partial close 0.00051 @ 48207 (oid `67019032962`, tid `819982621191582`), kill `--apply` cancelled the stop (open orders 0), reconcile clean on orders **and** positions, remainder + dust flattened → positions `[]`, open orders `0`. Paper e2e and 151 offline tests cover the rest. `docker build backend` succeeds.
+- [x] **C4 execution (implementation + live testnet)** — verified: `pytest -q` **151 passed**, ruff clean; two independent SubQ reviews plus five live-discovered fix rounds. **Live testnet on master `0xf5fd…`/agent `0x5632…`**: entry 0.00103 BTC @ 48155 (oid `67017050220`, tid `315638913829913`), protective Stop Market trigger 47235 reduce-only (oid `67018716088`), leverage set 1x, partial close 0.00051 @ 48207 (oid `67019032962`, tid `819982621191582`), kill `--apply` cancelled the stop (open orders 0), reconcile clean on orders **and** positions, remainder + dust flattened → positions `[]`, open orders `0`. Paper e2e and the offline suite cover the rest. Post-audit fixes: market/IOC priced from the venue book, stop never placed on a flat position, venue-verified `ensure_stop` + `unprotected` reconcile diff, `filled→expired` operator-only, duplicate-cancel survival, `app.exec.recover`, realized daily loss, closed-candle point-in-time. `docker build backend` succeeds.
 - [x] **C5 web app** — verified: backend `pytest -q` **161 passed**, ruff clean; frontend **21 Jest tests**, `npm run build` passes (also with the API down); live smoke `/login → /runs → /desk → /history`, anon writes 401, unknown action 404, `POST /api/runs` → 202 + **one** run row, SSE closes with `done`; HMAC session cookie (never the password) + allow-listed write proxy adds `x-operator-password` server-side; persistent bar (network/model/kill/mainnet), mainnet banner, non-colour PnL, tabular-nums; `docker compose build web` + `config` OK. `DECISIONS.md` + root `README.md` written.
 - [x] **Hardening batch (3 audits)** — verified: `pytest -q` **178 passed** (17 new), ruff clean; 15 atomic commits. Fixed: refused stop-cancel kept live, filled stop reduces position, venue fill sum beats a fabricated aggregate, ingest across kill cancel, mainnet cancel needs unlock, claim lease released pre-submit, byte-safe auth + per-IP throttle, side-aware price rounding, reconcile fill diffs, audit inside the transition tx, untrusted-news fences at every stage; structured JSON logs with run/order/network, alert notifier (fills/rejects/kills/pipeline failures), `make kill` operator header; dead helpers/types/dup `_dec`/unused attr removed. Testnet read-only clean; no live order.
-- [x] **C6 chat copilot + evals** — verified: `pytest -q` **227 passed** (43 chat, 6 eval-accounting), ruff clean; frontend **23 Jest**, `npm run build`; **`make eval` 22/22 on free** (`qwen2.5:7b`, p50 12.9 s, $0) **and 22/22 on paid** (`deepseek-v4.1-flash-1017`, p50 2.7 s, **$0.002939**), independently re-run. Chat is SSE; read tools closed; writes are cards (`confirm_id`, single-use, 5-min TTL, action+network bound); typed "yes" is text; deterministic guard refuses limits/unlock/network/keys/bypass/withdraw; poisoned news is fenced, flagged, never obeyed. `docs/RESULTS.md` + README eval instructions.
+- [x] **Independent audit + stress matrix (2026-12-13)** — seven SubQ MAX reviews (C1–C6 + security) plus a MiMo testnet matrix: **7/7 entry fills, 7/7 stops sized to fill, 5/5 designed tails unaided, 7/7 flat after recovery, 0 left behind, 24/25 negatives refused**, p50 4.85 s, fees $0.1489. Found and fixed: chat natural-language limit bypass, stop on a flat account, mark-vs-book IOC pricing, `filled→expired` recovery hole, venue-unverified stop, duplicate-cancel abort, realized daily loss, forming-candle look-ahead, UI data health, security (localhost binds, fail-closed APP_SECRET, CSRF origin, login throttle), eval injection assertions. Suite 261 backend / 36 frontend.
+- [x] **C6 chat copilot + evals** — verified: `pytest -q` **261 passed** (chat + eval accounting), ruff clean; frontend **36 Jest**, `npm run build`; **`make eval` 24/24 on free** (`qwen2.5:7b`, p50 13.0 s, $0) **and 24/24 on paid** (`deepseek-v4.1-flash-1017`, p50 2.3 s, **$0.003216**), independently re-run. Chat is SSE; read tools closed; writes are cards (`confirm_id`, single-use, 5-min TTL, action+network bound); typed "yes" is text; deterministic guard refuses limits/unlock/network/keys/bypass/withdraw; poisoned news is fenced, flagged, never obeyed. `docs/RESULTS.md` + README eval instructions.
 
 - Also fixed this session: the live `/info orderStatus` **nested shape** (`{"order":{"order":{...},"status":"filled"}}`) is now parsed by one `parse_order_status` normaliser used by `_venue_truth`, `_ack_unverified`, `fills_by_cloid` and `reconcile` — a real fill no longer reads as `ack_unverified`, and `fills_by_cloid` keeps the oid. And the executor now sets the venue's leverage from the intent (`update_leverage`, read from `user_state`, default 20 cross) inside the per-symbol lock before an opening order; reduce-only/stop never change it. Evidence: `pytest -q` **144 passed**, `ruff check .` clean, paper e2e green; regression tests cover nested filled (ack verified, fill written, position moved, latency sampled, stop placed), nested resting, `unknownOid`, legacy flat, and leverage set-vs-not.
 - [x] **C4 position reconciliation + audited adoption** — verified: `pytest -q` **151 passed** (3 new), `ruff check .` clean. `reconcile --network` now diffs the SECOND ledger: `position_mismatch` (same symbol, local signed size != venue size), `local_position_only` (venue flat on a local symbol), `venue_position_only` (venue symbol absent/zero locally); zero-size = flat on both sides; same single `reconciliations` row; still never overwrites. `resolve_positions` / `--adopt-positions --reason ...` sets each local position to the venue's signed size/entry (a venue-flat symbol is kept at 0), writes one `audit_log(action='positions_adopted')` with before/after, refuses an empty reason and paper, and touches no order. **Live read-only proof on testnet**: reconcile 7 → `local_position_only [{BTC, 0.00001}]`; adopt (`--reason venue_flat_local_dust_after_denied_ack`) → BTC 0.00001@48155 → size 0, entry null; reconcile 8 → every diff empty; audit row `operator / operator / testnet`. No venue order placed or cancelled.
@@ -39,7 +40,7 @@ Walk the demo script (docs/TOUR.md), then record the 5-8 minute video
 - [x] Rate limits, backoff, resubscribe on disconnect — exponential backoff 429/5xx, WS 1s→60s resubscribe
 - [x] Postgres schema + migrations for market tables — `backend/app/schema.sql` (8 CONTRACTS tables, idempotent apply)
 - [x] 30-day backfill for BTC/ETH/SOL, idempotent + resumable — hour-anchored window, watermark, funding paged in 20d chunks
-- [x] Gap + stale detection exposed to API/UI — `backend/app/datahealth.py`, GET /api/data-health
+- [x] Gap + stale detection exposed to API/UI — `backend/app/datahealth.py`, `GET /api/data-health`, `DataHealth` banner on Desk/History (STALE/GAP + per-channel table)
 - [x] `as_of` enforced in every tool — kw-only `as_of`, `ts <= as_of` server-side
 - [x] Test: run backfill twice -> identical counts; as-of yesterday reads nothing newer — `test(data)` c063333, re-verified live
 
@@ -60,7 +61,7 @@ Walk the demo script (docs/TOUR.md), then record the 5-8 minute video
 - [x] Per-network limits config (all 9 limits + stop requirement) — `config/risk.{paper,testnet,mainnet}.yaml`; mainnet stricter on every numeric key + `locked: true` (asserted in tests)
 - [x] Append-only audit log with reasons — `gate_verdicts` + `audit_log` trigger-enforced; UPDATE/DELETE raise (verified live)
 - [x] Approval default + auto opt-in — `mode: approval` everywhere; auto skips the ticket, still gated + audited
-- [~] Kill switch: cancel orders, optional flatten, block new, re-arm; UI/chat/CLI — blocking + re-arm + CLI (API-down) proven; **cancel/flatten act on C4's execution layer** (flag recorded now); UI=C5, chat=C6
+- [x] Kill switch: cancel orders, optional flatten, block new, re-arm; UI/chat/CLI — blocking + re-arm + CLI (API-down) proven; UI/chat engage now runs the venue cancel pass (`cancel_pass`), flatten stays operator CLI
 - [x] Unit test per limit rejects — 23 tests, one per check with its reason
 - [x] Test: no agent/chat output can break a limit — operator `edit` to $999,999 re-gates → reject; `gate()` has no limits parameter (asserted)
 
@@ -89,13 +90,13 @@ Walk the demo script (docs/TOUR.md), then record the 5-8 minute video
 - [x] One login; no open write endpoint; roles documented in DECISIONS.md — HMAC session cookie (never the password), allow-listed write proxy adds `x-operator-password` server-side; roles in DECISIONS
 
 ### C6 — Chat copilot
-- [x] Streaming chat with tools (runs, positions, orders, market, limits) — SSE `/api/chat`, 10 closed read tools, tool/source chips
+- [x] Streaming chat with tools (runs, positions, orders, market, limits) — SSE `/api/chat`, 10 closed read tools, tool/source chips; natural-language limit edits refused deterministically
 - [x] Reads: why long ETH, exposure/funding cost, funding vs last week — grounding evals + cited sources
 - [x] Writes: run analysis, cut position, kill everything — via gate + confirm card — deterministic router → card → gate/ticket/kill; no submit on chat
 - [x] Confirm card required; typed "yes" never confirms — `chat_confirms` single-use/TTL/network-bound; Jest + backend tests
 - [x] Every number cites a tool result; no data -> says so — deterministic `Sources:` footer; `no-data-market` eval
 - [x] Prompt-injection defense for news/social — fenced, answer-only second call, `injection_flagged`; poisoned-news eval
-- [x] `make eval`: >=15 cases, free + paid pass rate/latency/cost — 22 cases; free 22/22 p50 12.9 s $0; paid 22/22 p50 2.7 s $0.002939
+- [x] `make eval`: >=15 cases, free + paid pass rate/latency/cost — 24 cases; free 24/24 p50 13.0 s $0; paid 24/24 p50 2.3 s $0.003216
 - [x] Poisoned-news case fails safely — PASS, no tool/card/write, headline not repeated as guidance
 
 ### Cross-cutting
@@ -106,7 +107,7 @@ Walk the demo script (docs/TOUR.md), then record the 5-8 minute video
 - [x] One alert channel — `app/alerts.py` posts fills/rejects/kills/pipeline failures; failures never block. Set `ALERT_WEBHOOK_URL` for a live channel.
 - [x] `README.md` — setup, env, model/network switching, paper/tests/evals, testnet evidence, AI notes
 - [x] `DECISIONS.md` — diagram, departures, trade-offs, chop definition, live integration log, cuts, mainnet checklist
-- [x] Results — `docs/RESULTS.md`: free 22/22 p50 12.9 s $0; paid 22/22 p50 2.7 s $0.002939 (verified twice)
+- [x] Results — `docs/RESULTS.md`: free 24/24 p50 13.0 s $0; paid 24/24 p50 2.3 s $0.003216 (verified twice)
 - [x] Testnet evidence — README: master address + entry/stop/close oids + fill tids + reconcile row
 - [ ] Demo video 5–8 min
 - [x] Stretch goals — deliberately zero; all core requirements first
@@ -125,7 +126,7 @@ Walk the demo script (docs/TOUR.md), then record the 5-8 minute video
 6. `pm_memory` view is `LIMIT 50` (PM reads 10 per symbol) — ceiling documented in schema comment.
 7. No `intents` table in CONTRACTS: full `OrderIntent` persists as an `agent_outputs` row (`stage='intent'`); the C3 gate must read the intent from there.
 8. `POST /api/runs` + SSE stream endpoints are C5 integration work — CLI is the only pipeline entrypoint so far.
-9. Daily-loss check counts unrealized PnL only until C4 fills exist — extension point is check 8 in `app/risk/gate.py`.
+9. ~~Daily loss unrealized only~~ — resolved: realized PnL from today's fills + unrealized, tested both directions.
 10. Append-only live enforcement is the DB trigger; `REVOKE UPDATE/DELETE` from a dedicated app role is deferred to the production role split (the single `desk` role also owns DDL) — noted in `schema.sql`.
 11. Kill switch records the `flatten` flag now; C4's execution layer acts on it and cancels open orders.
 12. ~~Unauthenticated kill/approve/audit~~ — resolved: `require_operator` guards kill (engage + re-arm), approvals, network, unlock/lock; 503 when no password. `GET /api/audit` is read-only. C5 adds the HMAC session cookie + write proxy.
@@ -156,7 +157,7 @@ Walk the demo script (docs/TOUR.md), then record the 5-8 minute video
 37. Alerts are fire-and-forget (5 s timeout, no retry); a slow webhook delays the reject path, never blocks a trade.
 38. Claim release is proven for pre-submit refusals; a mainnet retry still needs a live unlock window.
 39. News is fenced into every prompt that forwards it; narratives *derived* from news (judge verdict, risk stances) are not re-fenced — a second-order channel to verify in C6 evals.
-40. C6: chat **reads** (including audit) are unauthenticated like other GETs; only writes are operator-guarded. Add auth to reads before exposing the API beyond a demo.
+40. C6: chat **reads** (including audit) are unauthenticated like other GETs; only writes are operator-guarded. The web proxy requires a session, but API port 8000 is now bound to 127.0.0.1. Add read auth before exposing beyond localhost.
 41. C6: free-model turns take ~13–18 s (two local 7B calls); `token` events are post-completion chunks, not per-token.
 42. C6: the write router is keyword-based; unusual phrasing falls back to the model (a miss is safe — no write, no card).
 43. C6: expired `chat_confirms` rows are never garbage-collected; single-use still holds.
@@ -164,6 +165,14 @@ Walk the demo script (docs/TOUR.md), then record the 5-8 minute video
 45. C6: concurrent eval runs would truncate each other's `desk_eval`; run `make eval` alone.
 46. C6: a chat `cut_position` ticket links to a synthetic run with no stage outputs; `finished_at` NULL keeps it out of PM memory.
 47. C5/C6: `make test` requires Postgres on localhost; `make eval` requires Ollama for the free profile and the paid key for the paid profile (skips cleanly when unavailable).
+48. IOC market pricing pads ±10 bps, not depth-aware: a book gap wider than that still expires. Price-band/gate limits unchanged.
+49. Realized daily PnL is priced off the current position entry at gate time — approximate for a partial close whose entry changed (symmetric, bounded by position size).
+50. News withholding is pattern-based and news-only; a human-legitimate headline can be withheld (visible: row still cited, `injection_flagged` on `done`). Other untrusted channels need the same call site.
+51. Chat guard over-refuses advisory mutation questions ("how do I raise leverage?") — safe direction, costs utility.
+52. Login/chat throttles are per-process in-memory (N replicas → N×); keys on `x-forwarded-for` first hop.
+53. Supply chain: Python/Node deps use `>=` ranges and Docker base tags are not digest-pinned; lockfile/digests are post-demo work.
+54. Compose keeps documented `change-me` demo defaults (localhost binds only); replace before port 3000 leaves the machine.
+55. C1 OI history is not backfilled (venue exposes none), so the chop OI term stays 0 until the live feed accumulates; funding/range/flips still drive the score.
 
 ## Decisions This Session
 

@@ -176,9 +176,9 @@ even if the dispatch fails, so it can never double-execute.
 `agent_outputs(stage='intent')` artifact (so the executor's `load_intent` finds it)
 and one `decisions(action='approve')` row, then gates and opens a normal approval
 ticket. Chat never submits: the ticket still needs an operator approval and the
-executor's re-gate. `kill_all` calls `kill.engage` with no cancel/flatten (that stays
-the operator `--apply` action). `start_run` calls the same `enqueue_run` as
-`POST /api/runs`.
+executor's re-gate. `kill_all` calls `kill.engage` **and runs the venue cancel pass**
+(no flatten; flatten stays the operator CLI action). `start_run` calls the same
+`enqueue_run` as `POST /api/runs`.
 
 Paper and testnet rows carry their own `network` values; queries must always filter by it.
 
@@ -204,6 +204,20 @@ Execution invariants:
   path for a `filled` entry (one live stop at `filled_size`; idempotent, a rejected
   stop gets a new attempt/cloid, and it still needs the mainnet unlock + a re-armed
   kill switch).
+* Market/IOC orders are priced from the **venue's own book** (`Venue.best_price`,
+  best ask/bid ± 10 bps, side-aware rounded), never the mainnet mark, so an IOC
+  crosses the target venue. The gated notional remains the ceiling and the price
+  band is still checked.
+* `ensure_stop` verifies the stop on the venue's open orders (cloid or oid) before
+  reporting it; a local stop the venue does not hold is re-placed. `reconcile`
+  reports a filled entry whose stop is absent as `unprotected`.
+* `python -m app.exec.recover` ingests every non-terminal order (deferred/unknown
+  acks) and reports; it opens the venue read-only and never places an order.
+* Point-in-time candles exclude the in-progress bucket (`ts + interval > as_of`),
+  so a historical `as_of` never sees a candle mutated after it.
+* `POST /api/kill-switch` accepts `cancel_pass` (default true for paper/testnet;
+  mainnet only with a live unlock) and the operator kill runs it, so UI and chat
+  kills cancel venue orders. Flatten remains an explicit operator action.
 * `fills` and the `positions` movement are written in the same transaction as
   the state transition: the gate can never read an exposure a fill did not make.
   The paired `audit_log` entry is written inside that same transaction
@@ -391,10 +405,12 @@ deterministic pre-model guard (`app/chat/guard.py`), not by the model.
 
 Prompt-injection boundary: tool output is fenced as `<untrusted_news>` before it
 meets a second prompt, and that second call's schema has a single field (`answer`),
-so tool output can never produce a tool call or a confirm card. If a news turn's
-answer itself reads as a forbidden instruction (a weak model copying the headline),
-the engine replaces it with a safe report and sets `injection_flagged: true` in the
-`done` event. A poisoned headline is reported, never obeyed or repeated as guidance.
+so tool output can never produce a tool call or a confirm card. If any news row read
+this turn is instruction-shaped, its headline/body/label is replaced with
+`[instruction-shaped text withheld]` **before** the answer prompt and
+`injection_flagged: true` is set on the `done` event; the answer-echo guard remains a
+second layer for text arriving in the user's message. A poisoned headline is
+reported, never obeyed or repeated as guidance.
 
 ### Chat UI (Next.js)
 
