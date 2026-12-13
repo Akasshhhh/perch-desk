@@ -342,6 +342,86 @@ async def test_latest_close_is_target_mark(pool):
     assert paper["latest_close"] == "100"                     # paper: candle close
 
 
+async def test_gather_data_carries_the_network_risk_limits(pool):
+    """Live blocker: the sizing roles never saw the cap ($6000 -> $4500 vs a $2000 cap).
+    `gather_data` now hands them the same limit set the gate enforces, as data."""
+    from app.agents.runner import gather_data, risk_context
+    from app.risk.limits import load_limits
+
+    await seed_market(pool)
+    await store.upsert_network_marks(pool, [("testnet", V, "BTC", T0, "120", "120")])
+    chop = {"score": "10", "components": {}, "formula_version": "v1"}
+    data = await gather_data(pool, "BTC", T0, chop, network="testnet")
+    limits = load_limits("testnet")
+    risk = data["risk"]
+    assert risk["network"] == "testnet"
+    # read from the config, never hardcoded: the operator tunes the profile separately
+    assert risk["max_order_notional_usd"] == str(limits.max_order_notional_usd)
+    assert risk["max_leverage"] == str(limits.max_leverage)
+    for key in ("max_position_per_symbol_usd", "max_total_exposure_usd",
+                "max_daily_loss_usd", "price_band_pct", "mode"):
+        assert risk[key] == str(getattr(limits, key)), key
+    # target mark + cap imply a max size, so the model can stay under it
+    assert Decimal(risk["max_size_at_target_mark"]) * Decimal("120") <= \
+        limits.max_order_notional_usd
+    assert risk_context("paper")["network"] == "paper"
+    assert "max_size_at_target_mark" not in risk_context("paper")
+
+
+async def test_trader_and_pm_see_the_cap_and_network_without_clamping(pool, monkeypatch):
+    """The cap reaches the trader and PM contexts; an in-cap intent is NOT clamped."""
+    from app.agents import prompts
+    from app.agents.runner import run_one
+    from app.market import network_marks as nm
+    from app.risk.limits import load_limits
+
+    for role in ("trader", "pm"):
+        system = prompts.system_prompt(role)
+        assert "risk.max_order_notional_usd" in system and "MUST" in system, role
+        assert "risk.max_leverage" in system and "network" in system, role
+
+    monkeypatch.setattr(settings, "network", "testnet")
+
+    async def fake_snapshot(p, network, symbols, *, ts=None):
+        await store.upsert_network_marks(p, [(network, V, "BTC", ts, "100", None)])
+        return {"BTC": "100"}
+
+    monkeypatch.setattr(nm, "snapshot_safe", fake_snapshot)
+    as_of = datetime.now(tz=UTC).replace(microsecond=0)
+    await store.insert_candles(pool, [
+        (V, "BTC", "1h", as_of - timedelta(hours=h), "99", "102", "98", "100", "10")
+        for h in range(3, -1, -1)])
+    await store.insert_funding(pool, [
+        (V, "BTC", as_of - timedelta(hours=h), "0.00001", None) for h in range(3, -1, -1)])
+    cap = str(load_limits("testnet").max_order_notional_usd)
+
+    seen: dict[str, list[str]] = {}
+    p = FakeProvider()                                  # proposes a $500 order, approves it
+    raw_complete = p.complete
+
+    async def capture(role, schema, system, context):
+        seen.setdefault(role, []).append(context)
+        return await raw_complete(role, schema, system, context)
+
+    p.complete = capture
+    providers = ProviderSet({"free": p, "paid": FakeProvider("fake-paid")})
+    outcome = await run_one(pool, "BTC", as_of, "free", providers, Budget(),
+                            {"profiles": {}})
+    assert outcome.status == "completed"
+    for role in ("trader", "pm"):
+        ctx = json.loads(seen[role][0])
+        assert ctx["risk"]["network"] == "testnet", role
+        assert ctx["risk"]["max_order_notional_usd"] == cap, role
+        if role == "pm":
+            assert ctx["network"] == "testnet"
+    # in-cap intent passes through untouched: context, not a bypass, and not a clamp
+    intent = json.loads((await pool.fetchrow(
+        "SELECT content FROM agent_outputs WHERE run_id=$1 AND stage='intent'",
+        outcome.run_id))["content"])
+    assert Decimal(intent["notional_usd"]) == Decimal("500") < Decimal(cap)
+    assert outcome.gate_verdict == "pass"
+
+
 async def test_run_snapshots_target_marks_before_the_gate(pool, monkeypatch):
     """`run_one` snapshots the target network's marks at run start (public /info, no
     keys), so a testnet run never rejects merely because nobody ran the CLI."""
