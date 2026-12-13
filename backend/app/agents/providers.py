@@ -280,6 +280,9 @@ def build_providers(cfg: dict) -> tuple[ProviderSet, Budget]:
     overrides = {role: spec["profile"]
                  for role, spec in cfg.get("roles", {}).items() if "profile" in spec}
     budget_cfg = cfg.get("budget", {})
-    return (ProviderSet(providers, overrides),
+    # The profile the config selects is the run's default, not a hardcoded "free":
+    # a caller that skips run_one() (which also sets it) must not silently run free.
+    default = str(cfg.get("model_profile", "free"))
+    return (ProviderSet(providers, overrides, default_profile=default),
             Budget(max_tokens=int(budget_cfg.get("max_tokens", 400_000)),
                     max_cost_usd=float(budget_cfg.get("max_cost_usd", 0.50))))

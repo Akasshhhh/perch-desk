@@ -50,18 +50,21 @@ async def test_build_providers_env_resolution_and_role_override(monkeypatch):
     monkeypatch.setenv("FREE_LLM_BASE_URL", "http://free.local/v1")
     monkeypatch.setenv("FREE_LLM_MODEL", "free-model")
     monkeypatch.setenv("PAID_LLM_MODEL", "paid-model")
-    cfg = {"profiles": {
+    cfg = {"model_profile": "paid", "profiles": {
         "free": {"adapter": "openai_compat", "base_url_env": "FREE_LLM_BASE_URL",
                  "model_env": "FREE_LLM_MODEL", "key_env": "FREE_LLM_API_KEY",
                  "default_base_url": "http://default", "default_model": "default-model"},
         "paid": {"adapter": "openai_compat", "base_url_env": "PAID_LLM_BASE_URL",
                  "model_env": "PAID_LLM_MODEL", "key_env": "PAID_LLM_API_KEY"}},
-        "roles": {"trader": {"profile": "paid"}},
+        "roles": {"market_analyst": {"profile": "free"}},
         "budget": {"max_tokens": 1234, "max_cost_usd": 0.25}}
     providers, budget = build_providers(cfg)
-    assert providers.for_role("market_analyst").model == "free-model"
+    # the config's selected profile is the default: a caller that skips run_one()
+    # must not silently run free, and a per-role override still wins
+    assert providers.default_profile == "paid"
+    assert providers.for_role("market_analyst").model == "free-model"  # override honored
     assert providers.for_role("market_analyst").base_url == "http://free.local/v1"
-    assert providers.for_role("trader").model == "paid-model"  # override honored
+    assert providers.for_role("trader").model == "paid-model"          # config default
     assert budget.max_tokens == 1234 and budget.max_cost_usd == 0.25
     await providers.base["free"].close()
     await providers.base["paid"].close()
