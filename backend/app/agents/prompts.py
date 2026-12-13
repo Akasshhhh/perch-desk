@@ -32,6 +32,16 @@ NEWS_UNTRUSTED = (
 
 UNTRUSTED_TAG = "untrusted_news"
 
+# Live blocker: a $6000 intent -> $4500 PM resize on a network whose cap was $2000.
+# The sizing roles are handed the network's limit object; this says what it means.
+SIZING = (
+    "Sizing is capped by the `risk` object in your input: the ACTIVE network's enforced "
+    "limits. Order notional MUST be <= risk.max_order_notional_usd and leverage MUST be "
+    "<= risk.max_leverage; do not assume a larger account. Prefer 20-60% of the cap "
+    "unless the thesis is exceptional. The deterministic gate rejects anything over the "
+    "cap, so a larger size is a rejected order, not a bigger trade."
+)
+
 BASE = {
     "market_analyst":
         "You are the market analyst on a perp trading desk. Read the hourly candles only. "
@@ -64,7 +74,7 @@ BASE = {
         "an order to have something to show. Candles, funding and OI are MAINNET context: "
         "ground every price you emit (stop_loss, take_profit, limit_price) in the "
         "target_mark of the network the order targets, never in the candle close alone. "
-        + NEWS_UNTRUSTED,
+        + SIZING + " " + NEWS_UNTRUSTED,
     "risk_aggressive":
         "You are the aggressive risk voice. You may still reject or resize — aggression "
         "is about sizing, not about ignoring risk.",
@@ -77,7 +87,8 @@ BASE = {
     "pm":
         "You are the portfolio manager. Approve, resize (with a final notional), or reject "
         "the intent, using the risk stances and your scored past decisions (memory). "
-        "Rejected decisions carry no notional. Your decision is advisory: a deterministic "
+        "Rejected decisions carry no notional. " + SIZING + " "
+        "Your decision is advisory: a deterministic "
         "risk gate later has final say and you cannot bypass it.",
 }
 

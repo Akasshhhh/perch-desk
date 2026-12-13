@@ -129,6 +129,7 @@ def build_graph(pool: asyncpg.Pool, run_id: UUID, providers: ProviderSet,
         ctx = {"reports": _reports(state), "judge": state["judge"].model_dump(),
                "chop": _chop_data(d), "latest_close": d["latest_close"],
                "network": d["network"], "target_mark": d["target_mark"],
+               "risk": d["risk"],
                "market_context": (
                    "candles and funding are MAINNET context; the order levels "
                    "(limit_price, stop_loss, take_profit) must be grounded on "
@@ -170,6 +171,7 @@ def build_graph(pool: asyncpg.Pool, run_id: UUID, providers: ProviderSet,
                            {"intent": state["intent"].model_dump(),
                             "judge": state["judge"].model_dump(),
                             "chop": _chop_data(state["data"]),
+                            "risk": state["data"]["risk"],
                             "memory": state["data"]["memory"]})
             return {"stances": [s]}
         return node
@@ -179,6 +181,8 @@ def build_graph(pool: asyncpg.Pool, run_id: UUID, providers: ProviderSet,
                        {"intent": state["intent"].model_dump(),
                         "stances": [s.model_dump() for s in state["stances"]],
                         "memory": state["data"]["memory"],
+                        "network": state["data"]["network"],
+                        "risk": state["data"]["risk"],
                         "chop": _chop_data(state["data"])})
         # The PM is the final sizing authority: a resize must flow into the intent
         # that the gate sees (C3) — not just into the decisions row.

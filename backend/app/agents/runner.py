@@ -19,6 +19,7 @@ from app.agents.providers import Budget, ProviderSet, build_providers, load_mode
 from app.config import settings
 from app.risk import approvals
 from app.risk.gate import gate
+from app.risk.limits import load_limits
 
 
 @dataclass
@@ -35,6 +36,30 @@ def hour_trunc(dt: datetime) -> datetime:
     return dt.replace(minute=0, second=0, microsecond=0)
 
 
+RISK_KEYS = (
+    "max_order_notional_usd", "max_position_per_symbol_usd",
+    "max_total_exposure_usd", "max_leverage", "max_daily_loss_usd",
+    "price_band_pct", "mode",
+)
+
+
+def risk_context(network: str, mark=None) -> dict:
+    """The active network's enforced limits as DATA for the sizing roles.
+
+    Live blocker: the trader/PM proposed $6000 -> $4500 on a network whose cap was
+    $2000, because neither ever saw a limit. Same `load_limits` config the gate
+    reads — this only tells the model the cap, it never clamps: the gate stays the
+    authority, so a model that ignores this still gets rejected.
+    """
+    limits = load_limits(network)
+    out = {"network": network, **{k: str(getattr(limits, k)) for k in RISK_KEYS}}
+    if mark is not None and Decimal(str(mark)) > 0:
+        out["max_size_at_target_mark"] = str(
+            (limits.max_order_notional_usd / Decimal(str(mark)))
+            .quantize(Decimal("0.000001")))
+    return out
+
+
 async def gather_data(pool: asyncpg.Pool, symbol: str, as_of: datetime,
                       chop_json: dict, network: str | None = None) -> dict:
     """Every read goes through app/tools with the run's as_of — no look-ahead.
@@ -44,6 +69,8 @@ async def gather_data(pool: asyncpg.Pool, symbol: str, as_of: datetime,
     on it: a stop derived from a mainnet close sits where the testnet book never
     traded (live: a 1% stop fired on placement). testnet/mainnet `latest_close` IS
     the target mark; paper keeps the candle close (the paper venue fills on marks).
+    `risk` is that network's limit set, so the sizing roles see the cap they are
+    actually judged against.
     """
     network = network or settings.network
     candles = await tools.candles(pool, symbol, as_of=as_of, limit=48)
@@ -55,6 +82,7 @@ async def gather_data(pool: asyncpg.Pool, symbol: str, as_of: datetime,
         latest_close = candles[-1]["close"] if candles else None
     return {
         "network": network,
+        "risk": risk_context(network, latest_close),
         "target_mark": target,
         "candles": candles,
         "funding": await tools.funding(pool, symbol, as_of=as_of, limit=48),
@@ -149,4 +177,4 @@ async def run_one(pool: asyncpg.Pool, symbol: str, as_of: datetime,
     return RunOutcome(run_id, status, intent_id, pm_action, error, gate_verdict)
 
 
-__all__ = ["RunOutcome", "gather_data", "hour_trunc", "run_one"]
+__all__ = ["RISK_KEYS", "RunOutcome", "gather_data", "hour_trunc", "risk_context", "run_one"]
