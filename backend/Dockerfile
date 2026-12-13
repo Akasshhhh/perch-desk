@@ -6,11 +6,16 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# Dependencies first (the app itself is installed in editable-free form below).
-COPY pyproject.toml ./
-COPY app ./app
+# Build context is the repo root (docker-compose), so the app and its config are
+# both available. `load_models_config` resolves the repo layout to /config.
+COPY backend/pyproject.toml ./
+COPY backend/app ./app
 
 RUN pip install --no-cache-dir .
+
+# The model routing config is data, not code: the image must carry it or every
+# run dies at import time with FileNotFoundError.
+COPY config /config
 
 EXPOSE 8000
 

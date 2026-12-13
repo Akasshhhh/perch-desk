@@ -38,14 +38,14 @@ def hour_trunc(dt: datetime) -> datetime:
 async def gather_data(pool: asyncpg.Pool, symbol: str, as_of: datetime,
                       chop_json: dict) -> dict:
     """Every read goes through app/tools with the run's as_of — no look-ahead."""
-    candles = await tools.candles(pool, symbol, as_of=as_of, limit=168)
+    candles = await tools.candles(pool, symbol, as_of=as_of, limit=48)
     memory = await persist.pm_memory(pool, symbol)
     return {
         "candles": candles,
-        "funding": await tools.funding(pool, symbol, as_of=as_of, limit=168),
-        "oi": await tools.open_interest(pool, symbol, as_of=as_of, limit=48),
-        "marks": await tools.mark_prices(pool, symbol, as_of=as_of, limit=24),
-        "news": await tools.news(pool, as_of=as_of, symbols=[symbol], limit=50),
+        "funding": await tools.funding(pool, symbol, as_of=as_of, limit=48),
+        "oi": await tools.open_interest(pool, symbol, as_of=as_of, limit=24),
+        "marks": await tools.mark_prices(pool, symbol, as_of=as_of, limit=12),
+        "news": await tools.news(pool, as_of=as_of, symbols=[symbol], limit=10),
         "chop": chop_json,
         "latest_close": candles[-1]["close"] if candles else None,
         "memory": memory,

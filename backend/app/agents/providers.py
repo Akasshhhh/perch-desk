@@ -7,6 +7,7 @@ validation error -> one fresh retry -> StageError (the stage then fails cleanly)
 Keys come from env only (FREE_LLM_* / PAID_LLM_*); they are never logged, never
 placed in prompts. Cost per call is usage x the profile's per-1k rates.
 """
+import asyncio
 import json
 import os
 from collections.abc import Awaitable, Callable
@@ -114,15 +115,19 @@ class OpenAICompatProvider:
 
     def __init__(self, base_url: str, model: str, api_key: str | None = None,
                  cost_per_1k_in: float = 0.0, cost_per_1k_out: float = 0.0,
-                 timeout_s: float | None = None, json_schema: bool = False):
+                 timeout_s: float | None = None, json_schema: bool = False,
+                 max_concurrency: int = 4, max_tokens: int = 800):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
         self.json_schema = json_schema
         self.cost_in, self.cost_out = cost_per_1k_in, cost_per_1k_out
-        # Cold local-Ollama model loads and slow paid routes can exceed 120s;
-        # default 300s, override with LLM_TIMEOUT_S.
-        timeout_s = timeout_s or float(os.environ.get("LLM_TIMEOUT_S", "300"))
+        # A local 7B behind Ollama thrashes when the three analysts fan out at
+        # once; config/models.yaml sets free=1, paid=4. A slow queue can also
+        # exceed 300s, so default 600s (override LLM_TIMEOUT_S).
+        timeout_s = timeout_s or float(os.environ.get("LLM_TIMEOUT_S", "600"))
+        self.max_tokens = max_tokens
+        self._sem = asyncio.Semaphore(max(1, max_concurrency))
         self._client = httpx.AsyncClient(timeout=timeout_s)
 
     async def close(self) -> None:
@@ -145,11 +150,12 @@ class OpenAICompatProvider:
         else:
             fmt = {"type": "json_object"}
         body = {"model": self.model, "messages": messages, "temperature": 0,
-                "response_format": fmt}
+                "max_tokens": self.max_tokens, "response_format": fmt}
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
-        r = await self._client.post(f"{self.base_url}/chat/completions",
-                                    json=body, headers=headers)
-        r.raise_for_status()
+        async with self._sem:
+            r = await self._client.post(f"{self.base_url}/chat/completions",
+                                        json=body, headers=headers)
+            r.raise_for_status()
         data = r.json()
         u = data.get("usage") or {}
         t_in, t_out = u.get("prompt_tokens", 0), u.get("completion_tokens", 0)
@@ -276,7 +282,9 @@ def build_providers(cfg: dict) -> tuple[ProviderSet, Budget]:
             api_key=os.environ.get(prof.get("key_env", "")) or None,
             cost_per_1k_in=float(prof.get("cost_per_1k_in", 0)),
             cost_per_1k_out=float(prof.get("cost_per_1k_out", 0)),
-            json_schema=bool(prof.get("json_schema", False)))
+            json_schema=bool(prof.get("json_schema", False)),
+            max_concurrency=int(prof.get("max_concurrency", 4)),
+            max_tokens=int(prof.get("max_tokens", 800)))
     overrides = {role: spec["profile"]
                  for role, spec in cfg.get("roles", {}).items() if "profile" in spec}
     budget_cfg = cfg.get("budget", {})

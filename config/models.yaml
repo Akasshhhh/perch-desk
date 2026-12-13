@@ -15,6 +15,7 @@ profiles:
     default_model: qwen2.5:7b
     cost_per_1k_in: 0.0
     cost_per_1k_out: 0.0
+    max_concurrency: 1          # local Ollama: one analyst at a time
   paid:
     adapter: openai_compat
     base_url_env: PAID_LLM_BASE_URL
@@ -25,6 +26,7 @@ profiles:
     cost_per_1k_in: 0.000045   # $0.045/M in  (OpenRouter, deepseek-v4.1-flash-1017)
     cost_per_1k_out: 0.00025   # $0.25/M out
     json_schema: true          # strict JSON Schema via OpenRouter
+    max_concurrency: 4          # paid provider handles the analyst fan-out
 
 # Optional per-role overrides, e.g. route the trader to the paid profile:
 # roles:
