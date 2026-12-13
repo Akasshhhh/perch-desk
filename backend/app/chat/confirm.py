@@ -100,10 +100,11 @@ async def summary(pool: asyncpg.Pool, action: str, args: dict, *,
                            "passes the deterministic gate and needs an approval ticket."}
     if action == "kill_all":
         return {**base,
-                "effects": "Blocks every new order on this network immediately and is "
-                           "audited. It does NOT cancel venue orders or flatten positions "
-                           "(that is the operator kill with --apply). Re-arming is "
-                           "operator-only."}
+                "effects": "Blocks every new order on this network immediately, cancels "
+                           "the open orders on paper/testnet (mainnet only inside an "
+                           "operator unlock), and is audited. Positions are not "
+                           "flattened (that is the operator kill with --flatten). "
+                           "Re-arming is operator-only."}
     terms = await _cut_terms(pool, args, network)
     return {**base, "symbol": terms["symbol"], "fraction": str(terms["fraction"]),
             "position_size": str(terms["position_size"]), "side": terms["side"],
@@ -208,9 +209,20 @@ async def execute(pool: asyncpg.Pool, confirm_id: UUID, edited_args: dict | None
                                        profile=card["model_profile"],
                                        as_of=datetime.now(tz=UTC).replace(microsecond=0))
         elif action == "kill_all":
-            await kill.engage(pool, network, actor=actor, actor_type="chat",
-                              reason=f"chat confirm {confirm_id}", flatten=False)
+            # A kill from chat must also take the orders off the book: paper/testnet
+            # directly, mainnet only inside a live operator unlock window (a venue
+            # cancel is a write). Positions are never flattened here.
+            cancel = network in ("paper", "testnet")
+            if network == "mainnet":
+                from app.risk.unlock import is_unlocked
+
+                cancel = await is_unlocked(pool, network)
+            report = await kill.engage(pool, network, actor=actor, actor_type="chat",
+                                       reason=f"chat confirm {confirm_id}", flatten=False,
+                                       cancel_apply=cancel)
             result = {"kill_switch": await kill.state(pool, network)}
+            if report is not None:
+                result["cancel_pass"] = report
         else:
             result = await _cut(pool, args, actor=actor)
     except ConfirmError:

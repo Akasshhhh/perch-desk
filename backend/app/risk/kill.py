@@ -7,9 +7,9 @@ operator-only action that unblocks trading. Both write the append-only audit log
 Cancellation boundary (C4):
   * `engage(cancel_apply=True)` runs a cancellation pass through `app/exec`.
   * Paper: cancelling IS local state, so the pass transitions the rows.
-  * Testnet/mainnet: real venue cancels happen ONLY when an operator explicitly
-    asks (`--apply` or `cancel_apply=True`). The HTTP kill route never passes it,
-    so a chat/agent-engaged kill blocks trading but cannot move funds by itself.
+  * Testnet/mainnet: real venue cancels happen ONLY when an operator asks
+    (`--apply`, or the operator-gated UI/chat kill for paper/testnet; mainnet
+    needs a live unlock window). The CLI stays explicit about `--apply`.
   * Positions are never flattened here; flatten stays an explicit venue-ops action.
 
 CLI (works while the API is down): python -m app.risk.kill --engage [--flatten]

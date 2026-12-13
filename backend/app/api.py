@@ -141,16 +141,26 @@ async def market(symbol: str, as_of: datetime | None = None) -> dict:
 @app.post("/api/kill-switch")
 async def kill_switch(body: KillSwitchBody,
                       actor: str = Depends(exec_api.require_operator)) -> dict:
-    """Engage blocks new orders for the active network (flatten flag is acted on
-    by C4's execution layer); engage=false re-arms. Both need the operator header:
-    a re-arm is exactly as dangerous as an unlock."""
+    """Engage blocks new orders for the active network and, from the operator UI,
+    CANCELS every open order too: paper/testnet directly, mainnet only inside a live
+    operator unlock window (a cancel is a venue write). engage=false re-arms. The
+    CLI keeps its explicit `--apply`; this route is already operator-gated, so the
+    button and the CLI end up in the same place."""
     pool = _pool()
     network = settings.network
     if body.engage:
-        await kill.engage(pool, network, actor=actor,
-                          reason=body.reason, flatten=body.flatten)
-    else:
-        await kill.re_arm(pool, network, actor=actor, reason=body.reason)
+        cancel = network in ("paper", "testnet")
+        if network == "mainnet":
+            from app.risk.unlock import is_unlocked
+
+            cancel = await is_unlocked(pool, network)
+        report = await kill.engage(pool, network, actor=actor, reason=body.reason,
+                                   flatten=body.flatten, cancel_apply=cancel)
+        state = await kill.state(pool, network)
+        if report is not None:
+            state["cancel_pass"] = report
+        return state
+    await kill.re_arm(pool, network, actor=actor, reason=body.reason)
     return await kill.state(pool, network)
 
 

@@ -236,3 +236,31 @@ async def test_post_runs_rejects_a_future_as_of(pool, monkeypatch):
                            headers={"x-operator-password": "secret"})
     assert res.status_code == 422
     assert "future" in res.json()["detail"]
+
+
+async def test_api_kill_engage_cancels_a_paper_order(pool, monkeypatch):
+    """The operator kill button must take the orders off the book, not just block."""
+    monkeypatch.setattr(settings, "operator_password", "secret")
+    monkeypatch.setattr(settings, "network", "paper")
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO orders (intent_id, network, venue, symbol, side, order_type,
+                                   tif, size, cloid, state, order_role)
+               VALUES (gen_random_uuid(),'paper','hyperliquid','BTC','buy','limit','Gtc',
+                       1,'0xkillme','acknowledged','entry')""")
+
+    import httpx
+
+    from app import api as api_mod
+
+    api_mod.app.state.pool = pool
+    transport = httpx.ASGITransport(app=api_mod.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+        r = await c.post("/api/kill-switch",
+                         json={"engage": True, "reason": "operator halt"},
+                         headers={"x-operator-password": "secret"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["engaged"] is True and "0xkillme" in body["cancel_pass"]["cancelled"]
+    assert await pool.fetchval("SELECT state FROM orders WHERE cloid='0xkillme'") == \
+        "cancelled"
