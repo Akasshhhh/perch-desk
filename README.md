@@ -292,15 +292,12 @@ No mainnet order was placed. Full log and corrections: [docs/TEST-REPORT-2026-12
 
 ## Status and roadmap
 
-**Shipped:** all six capability areas above; live testnet round trip and stress matrices;
-273 backend + 36 frontend tests; 25-case free/paid evals; Docker Compose; structured logs;
+**Shipped:** all six capability areas above; live testnet round trip and stress matrices; target-network marks and fill-side stop re-anchoring;
+287 backend + 36 frontend tests; 25-case free/paid evals; Docker Compose; structured logs;
 alert notifier; chat confirm cards; mainnet lock.
 
 **Known limits, stated on purpose:**
 
-- The gate's price checks read the mark of the **network the order targets** (testnet's own
-  `network_marks` snapshot, never a mainnet fallback), and a protective stop that would
-  fire for the actual fill is re-anchored before it rests instead of being left naked.
 - Mainnet locks and refuses correctly; a mainnet **account read** is proven read-only via
   `python -m app.exec.account` (no key, no signer), but no mainnet key is configured.
 - Chat answers cite sources as a footer; **per-number** source links are the next step.

@@ -5,12 +5,12 @@
 
 ## Current Focus
 
-**All six requirements complete.** C6 chat + 22-case evals verified on free and paid. Next: final audit findings, demo video, and results polish.
+**Target-market grounding + risk-aware sizing complete** (287 tests). The testnet dry run proved target-mark pricing and stop placement; a local DNS outage forced an audited reduce-only close, and the venue is flat at 400.53. Next: **record the demo video** from `.opencode/notes/DEMO-SCRIPT.md`, then per-number citations / CI / live alert.
 
 ## Next Command
 
 ```
-Walk the demo script (docs/TOUR.md), then record the 5-8 minute video
+Record the 5-8 minute demo using .opencode/notes/DEMO-SCRIPT.md
 ```
 
 ## Done
@@ -103,7 +103,7 @@ Walk the demo script (docs/TOUR.md), then record the 5-8 minute video
 ### Cross-cutting
 - [x] `docker compose up` with paper venue + free model, no paid/venue keys — **verified**: `docker compose up -d --build` built both images and started api+web+db; `/health` ok, `/login` 200, login→session→`/runs` 200, container→host Ollama 200 (1 model), backfill runs inside the api container. `demo-data` + host-Ollama wiring (`6e47042`).
 - [x] Tests: gate, state machine, rounding, idempotency, backfill — **287 backend + 36 frontend**, every audit finding keeps its regression test
-- [~] GitHub Actions CI — workflow provisions Postgres and runs backend + frontend; not observed green in Actions (repo not pushed)
+- [~] GitHub Actions CI — workflow now triggers on `master` (commit 8089916) and provisions Postgres + backend/frontend; needs a push to run, not yet observed green
 - [x] Structured logs with run/order ids — JSON formatter + contextvars (`run_id`, `order_id`, `network`), tested
 - [x] One alert channel — `app/alerts.py` posts fills/rejects/kills/pipeline failures; failures never block. Set `ALERT_WEBHOOK_URL` for a live channel.
 - [x] `README.md` — setup, env, model/network switching, paper/tests/evals, testnet evidence, AI notes

@@ -82,6 +82,7 @@ regression test. This is the hardening record, not churn.
 | 10 | Outage expired a live order | lookup exception treated as "unknown" | `adeb346` deferred vs unknown | `test_lookup_failure_never_expires_and_keeps_the_cloid` |
 | 11 | Kill could orphan a partial fill | cancel ran before fill ingestion | `5a6408b` ingest → cancel | `test_kill_cancel_ingests_the_partial_fill_before_cancelling` |
 | 12 | Reconcile hid a position diff | only orders were compared | `a2d9c83` both ledgers | `test_reconcile_reports_position_diffs_not_just_orders` |
+| 13 | Testnet stop fired on placement; gate band used the mainnet mark | gate/levels priced off the wrong network | `53d1150`..`74ed939` target marks + fill-side re-anchor | `test_gate_reads_target_network_mark`, `test_stop_wrong_side_after_fill_is_reanchored_not_naked` |
 
 **Retraction (kept visible on purpose):** we first reported "the testnet venue is
 inconsistent". That was wrong. The configured account address was the **API agent**, not its
