@@ -4,7 +4,7 @@
 // tool/source chips behind them, and turns a write INTENT into a confirm card.
 // A typed "yes" is only a chat message: the card's Confirm button is the sole
 // caller of the write proxy.
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { utc } from "@/lib/format";
 import type {
   ChatConfirm,
@@ -368,6 +368,42 @@ export function ConfirmCard({
   onCancel: () => void;
 }) {
   const s: ConfirmSummary = card.summary;
+  const dialog = useRef<HTMLDivElement>(null);
+
+  // Modal keyboard contract: focus lands inside, Tab cycles inside, and closing
+  // returns focus where it was. Without this, a keyboard user tabs into the page
+  // behind the card and can reach Desk controls while a write is pending.
+  useEffect(() => {
+    const restore = document.activeElement as HTMLElement | null;
+    const node = dialog.current;
+    const focusables = () =>
+      Array.from(
+        node?.querySelectorAll<HTMLElement>(
+          "button:not([disabled]), [href], input, select, textarea, [tabindex]:not([tabindex='-1'])",
+        ) ?? [],
+      );
+    focusables()[0]?.focus();
+    function onKey(event: KeyboardEvent) {
+      if (event.key !== "Tab") return;
+      const items = focusables();
+      if (items.length === 0) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+    node?.addEventListener("keydown", onKey);
+    return () => {
+      node?.removeEventListener("keydown", onKey);
+      restore?.focus?.();
+    };
+  }, []);
+
   const rows: [string, string | null][] = [
     ["Action", s.action],
     ["Network", s.network],
@@ -383,6 +419,7 @@ export function ConfirmCard({
   return (
     <div className="modal-backdrop" role="presentation">
       <div
+        ref={dialog}
         className="confirm-card modal"
         role="dialog"
         aria-modal="true"
