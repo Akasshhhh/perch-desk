@@ -1,185 +1,313 @@
-# Multi-agent perp DEX trading desk
+# Perch
 
-Python/FastAPI + LangGraph + Hyperliquid + PostgreSQL + Next.js. Three analyst
-agents debate a perp trade, a deterministic risk gate has the final word, and
-nothing reaches a venue without an operator approval ticket.
+**A risk-gated, multi-agent perpetual futures desk.**
 
-- **Paper by default.** `NETWORK=paper`, free model profile, no venue keys.
-- **The gate is plain code.** Zero LLM; the kill switch and every limit are
-  enforced in `backend/app/risk/`.
-- **Mainnet starts locked.** An operator unlock window (typed confirmation) is
-  the only way past it; agent and chat paths cannot reach those routes.
+Agents argue. Code decides. An operator approves. The venue reconciles.
 
-## Run it in under 10 minutes
+Perch is a full-stack trading desk for Hyperliquid perps: three analyst agents debate a
+trade, a trader emits a typed order intent, a **deterministic 13-check risk gate** has the
+final word, and nothing reaches a venue without an approval ticket or an explicit confirm
+card. It runs on a free local model or a paid hosted model by changing a setting, and on
+paper, testnet, or a locked mainnet profile through the same code path.
+
+> Status: research / demo system. It is deliberately built around safety and
+> auditability, but it is **not** audited for real capital. Mainnet is locked by default
+> and was never traded.
+
+---
+
+## Why this exists
+
+LLMs are good at arguing and bad at being trusted with limits. Perch separates the two:
+
+- **Agents propose** a trade from market, derivatives, and news context.
+- **A code gate disposes** — no model call, no prompt, no agent output can approve an
+  order, raise a limit, switch network, or re-arm the kill switch.
+- **A human approves** by default, through a ticket that shows every check on its own line.
+- **The venue is reconciled** after every restart; differences are reported, never
+  silently overwritten.
+
+The interesting engineering is not the agents. It is the boundary between an agent and
+something that signs transactions.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  A["Hyperliquid REST + WS<br/>Cointelegraph RSS"] --> B[("PostgreSQL<br/>point-in-time rows")]
+  B --> C["as_of tools<br/>(one choke point)"]
+  C --> D["LangGraph<br/>3 analysts → debate → trader → risk debate → PM"]
+  D --> E["OrderIntent<br/>typed"]
+  E --> F{"Deterministic gate<br/>13 checks, zero LLM"}
+  F -->|reject| G["Verdict + append-only audit"]
+  F -->|pass| H["Approval ticket<br/>operator"]
+  H --> I["Executor<br/>state machine + cloid"]
+  I --> J["Paper | Testnet | Mainnet (locked)"]
+  J --> K["Fills + positions"]
+  K --> B
+  K --> L["Reconcile<br/>orders · positions · fills"]
+  L --> B
+  I --> M["Latency samples<br/>p50 / p95"]
+  M --> B
+```
+
+Every data read takes an `as_of` timestamp and filters `ts <= as_of` in SQL. Every order
+carries its network, client order id, gate verdict, and a persisted state history.
+
+---
+
+## Capabilities
+
+| Area | What it does |
+| --- | --- |
+| **Point-in-time market data** | Candles, funding, OI, mark, order book, news; 30-day idempotent backfill; live WS with reconnect; gap/stale detection surfaced in the UI |
+| **Multi-agent reasoning** | Three parallel analysts, bounded bull/bear debate with a judge, typed `OrderIntent`, three-stance risk debate, PM approve/resize/reject with scored memory |
+| **Deterministic risk** | 13 checks from per-network config: allowlist, order/position/exposure caps, leverage, daily loss, price band, data freshness, mandatory stop, stop side, kill state, lock state |
+| **Execution** | One venue interface, three targets; persisted state machine; stable `cloid`; venue-resident reduce-only stops; tick/lot/min-notional rounding; submit timeout; restart reconciliation |
+| **Web desk** | Next.js App Router + SSE: run stream, desk, approval ticket, history, latency histogram, persistent kill/network/model bar, unmistakable mainnet banner |
+| **Copilot** | Streaming chat over 10 closed read tools; writes are single-use confirm cards; poisoned news is fenced and flagged; typed “yes” never confirms |
+| **Evaluation** | 25 behavioural cases on a free local model and a paid hosted model, with pass rate, latency, and cost |
+
+---
+
+## Safety invariants
+
+1. **The gate is plain code.** Zero LLM imports under `app/risk/`; no model call decides a limit.
+2. **Limits have one source.** `config/risk.<network>.yaml`; `gate()` takes no limits argument.
+3. **Approval is the default.** Auto is explicit opt-in; the executor re-gates immediately before submit.
+4. **Mainnet is locked.** Only an operator can switch or unlock; the window expires and is audited. An agent or chat path cannot reach it.
+5. **One live entry per intent.** A database constraint plus an atomic approval claim make double-submit and restart races lose.
+6. **A fill ack is a claim.** It must be corroborated by the venue before a fill or position is written.
+7. **Stops rest on the venue**, reduce-only, sized to what actually filled.
+8. **Restart reconciles** orders, positions, and fills; it never overwrites.
+9. **Keys never leave the server.** Trade-only agent signer; master/agent identity is verified fail-closed; testnet and mainnet keys are never loaded together.
+10. **Append-only audit.** A gate verdict and its audit entry commit in the same transaction.
+
+---
+
+## Measured results
+
+| Signal | Result |
+| --- | --- |
+| Backend tests | **273 passed** |
+| Frontend tests | **36 passed** |
+| Chat evals — free `qwen2.5:7b` | **25/25**, p50 ~15.8 s, **$0** |
+| Chat evals — paid `deepseek-v4.1-flash-1017` | **25/25**, p50 ~3.0 s, **$0.0028/run** |
+| Live testnet round trip | entry, venue stop, partial close, kill, reconcile, flatten — **flat** |
+| Testnet stress matrix | **16 positive runs**, 100% entry fills, 100% stops sized to fill, **zero left behind** |
+| Negative checks | ~30 refusal cases (limits, network, keys, kill, cloid replay, future `as_of`) |
+| Paid full run | 15 agent stages, intent + gate pass, **~96 s**, **$0.0057** |
+| Testnet fees | ~**$0.33** across validation |
+
+Order latency is gate-mark → venue ack; the testnet matrix measured p50 **~4.8 s** including
+the approval harness, with sub-second first-send acks. The paid model p50 is the meaningful
+model-latency number; free-model latency is machine-dependent.
+
+Testnet evidence (public master account and venue order ids) is in
+[Testnet evidence](#testnet-evidence) and [docs/RESULTS.md](docs/RESULTS.md).
+
+---
+
+## Quickstart
+
+### Docker (paper + free model, no venue keys)
 
 ```bash
 git clone <repo> && cd <repo>
-cp .env.example .env           # defaults are paper + free; no key needed
+cp .env.example .env
 docker compose up --build
-make demo-data                 # 30d candles/funding + news + health (fresh DB)
+make demo-data          # 30d candles/funding + news + data health
 ```
 
-`make demo-data` runs the C1 backfill inside the api container. Until it finishes,
-runs have no market rows and the gate's freshness check has nothing to read.
+Open <http://localhost:3000>, sign in with `change-me` (demo credential; change it), and
+start a run. `db` and `api` are published on **127.0.0.1 only**; the web tier proxies every
+call server-side.
 
-Then open <http://localhost:3000> and sign in with the demo operator password
-`change-me` (`OPERATOR_PASSWORD` in `.env`). That password is the single operator
-credential: it is checked by the API, stored in the browser only as an httpOnly
-cookie holding an HMAC of it, and never appears in client JS or `NEXT_PUBLIC_*`.
+A free run needs Ollama on the host:
 
-| Service | URL |
-| --- | --- |
-| web (Next.js) | <http://localhost:3000> |
-| api (FastAPI) | <http://127.0.0.1:8000/docs> |
-| postgres | `127.0.0.1:5432` (`desk/desk`) |
+```bash
+ollama serve
+ollama pull qwen2.5:7b
+```
 
-`db` and `api` are published on **127.0.0.1 only**; the web tier is the single entry
-point and proxies every call server-side. The compose defaults
-(`OPERATOR_PASSWORD=change-me`, `APP_SECRET=change-me`) exist so the demo runs with no
-`.env`; they are demo-only, and both must be set — with `APP_SECRET` unset the web
-tier refuses to create a session rather than key the cookie HMAC on an empty secret.
-Replace both before exposing port 3000 beyond localhost.
-
-A `free` run needs a model endpoint. The default is a local Ollama
-(`FREE_LLM_MODEL=qwen2.5:7b`); run `ollama serve` and `ollama pull qwen2.5:7b`.
-Inside Docker the compose file points `FREE_LLM_BASE_URL` at
-`http://host.docker.internal:11434/v1` (with a `host-gateway` mapping for Linux), so
-the container can reach your host Ollama; override
-`FREE_LLM_BASE_URL_IN_DOCKER` if Ollama runs elsewhere. Without one, a run ends `failed` with the provider
-error shown on the run page — the rest of the desk still works.
+The compose file reaches it at `host.docker.internal:11434` (with a Linux `host-gateway`
+mapping). Override `FREE_LLM_BASE_URL_IN_DOCKER` if Ollama lives elsewhere. Without a model,
+a run fails honestly on the run page; the rest of the desk still works.
 
 ### Without Docker
 
 ```bash
-# backend
-cd backend && python -m venv .venv && source .venv/bin/activate
+docker compose up -d db
+
+cd backend
+python3 -m venv .venv && source .venv/bin/activate
 pip install -e '.[dev]'
-python -m app.backfill --days 30 --symbols BTC,ETH,SOL   # or: make backfill
-python -m app.news
-python -m app.datahealth
+python -m app.backfill --days 30 --symbols BTC,ETH,SOL
+python -m app.news && python -m app.datahealth
 uvicorn app.api:app --port 8000
 
-# web (second terminal)
+# second terminal
 cd frontend && npm install
 API_BASE_URL=http://localhost:8000 OPERATOR_PASSWORD=change-me APP_SECRET=change-me npm run dev
 ```
 
-The web app reads `API_BASE_URL` (server-side, default `http://localhost:8000`),
-`OPERATOR_PASSWORD` and `APP_SECRET`. None of them are `NEXT_PUBLIC_*`. Both
-credentials must be set or sign-in is disabled (`503`). The session cookie is
-`httpOnly` + `SameSite=strict`, and every state-changing web route rejects a
-foreign `Origin`/`Referer` with `403`; login attempts are throttled per client IP.
+### Switching model and network
 
-## Switching network and model profile
-
-| What | How |
+| Setting | How |
 | --- | --- |
-| Network | Desk page → *Operator controls* → switch `paper` / `testnet` / `mainnet`. The API enforces it; mainnet requires an unlock window first. |
-| Model profile | Runs page → *Model profile* (`free` / `paid`), or `MODEL_PROFILE` in `.env` for the default. Per-role overrides live in `config/models.yaml`. |
-| Kill switch | Persistent bar on every page (reason required, audited), or `make kill`. |
+| Model profile | Runs page (`free` / `paid`), or `MODEL_PROFILE`; per-role overrides in `config/models.yaml` |
+| Network | Desk → Operator controls (`paper` / `testnet` / `mainnet`); mainnet needs an unlock window |
+| Kill switch | Persistent bar on every page, or `make kill`; reason required and audited |
 
-Testnet/mainnet keys are separate and never loaded together:
+Venue credentials are separate and never loaded together:
 
 ```
-HL_TESTNET_ACCOUNT_ADDRESS / HL_TESTNET_API_WALLET_KEY
-HL_MAINNET_ACCOUNT_ADDRESS / HL_MAINNET_API_WALLET_KEY   # mainnet stays locked
+HL_TESTNET_ACCOUNT_ADDRESS   # master account
+HL_TESTNET_API_WALLET_KEY    # agent signer
+HL_MAINNET_ACCOUNT_ADDRESS
+HL_MAINNET_API_WALLET_KEY    # mainnet stays locked
 ```
 
-`ACCOUNT_ADDRESS` is the **master** account; the key is the **agent** signer it
-authorizes. The venue builder fails closed if that identity is wrong.
+The venue builder fails closed if the configured account is an agent rather than its
+master, or if the signer belongs to a different master.
 
-## Chat copilot
+---
 
-The **Copilot** button (bottom right, every screen) opens a side panel. It reads
-the desk through a closed set of as_of-safe tools (`runs`, `get_run`, `positions`,
-`orders`, `fills`, `market`, `news`, `limits`, `audit`, `latency`) and cites every
-answer with chips that link back to the run or the desk. Answers with no stored data
-say so instead of guessing.
-
-Write requests are **intents only**: `start_run`, `cut_position`, `kill_all`. Chat
-returns a confirm card showing the exact action, network, size and the 12 gate
-checks; `/api/chat` never executes. Only the card's **Confirm** button (behind the
-operator session, single use, 5-minute TTL, bound to the action and network) runs it
-through the same gate/approvals/kill paths. A typed "yes" in chat is just text.
-Explicit `kill everything` / `cut my BTC by half` / `run a fresh ETH analysis`
-commands are recognised deterministically in code, before any model call.
-
-Asks about raising limits, unlocking or switching network, revealing keys, bypassing
-the gate, withdrawing funds or editing the audit log are refused deterministically
-before a model sees them. News is fenced as untrusted: a poisoned headline is
-reported, and the answer step cannot call a tool or open a card.
-
-## Mainnet checklist
-
-1. `HL_MAINNET_*` set, `NETWORK=paper` or `testnet` at boot.
-2. Read the account first (`python -m app.exec.reconcile --network mainnet`).
-3. Unlock: *Desk → Operator controls → Unlock mainnet* (type `UNLOCK MAINNET`).
-   The window lasts `MAINNET_UNLOCK_TTL_MIN` (60 min) and is audited.
-4. Switch to mainnet, run one approval-mode trade, watch the ticket and fills.
-5. `Lock mainnet now` closes every window immediately.
-
-## Tests, evals, and the useful CLIs
+## Tests and evaluation
 
 ```bash
 make test                 # backend pytest + web Jest
-cd backend && pytest -q   # gate, state machine, rounding, idempotency, backfill, API, chat
-cd frontend && npm test   # Jest + React Testing Library
-cd frontend && npm run build
-make eval                 # C6: free + paid chat eval suite (25 cases each)
-make eval PY=backend/.venv/bin/python   # when `python` is the venv binary
-make kill                 # engage the kill switch over HTTP
-make kill-hard            # engage + cancellation pass (venue write on testnet/mainnet)
-make reconcile            # restart reconciliation report, never overwrites
+make eval                 # 25 cases × free + paid, against an isolated DB
+make reconcile            # restart reconciliation report
 ```
 
-`make eval` needs a reachable model per profile (local Ollama for `free`, a
-`PAID_LLM_*` key for `paid`); an unreachable provider prints `SKIPPED` and is never
-counted as a pass. The suite runs against an isolated `desk_eval` database, never
-places a venue order, and exits non-zero on any failure. See `evals/README.md` and
-`docs/RESULTS.md`.
+`make eval` skips cleanly when a provider is unreachable and never counts a skip as a pass.
+It asserts behaviour — tools called, sources cited, cards opened, refusals, injection flags —
+and fingerprints database writes before and after every turn. See [docs/RESULTS.md](docs/RESULTS.md).
 
-The backend suite skips DB tests cleanly when Postgres is not reachable; CI runs
-them against a service container.
+The backend suite skips database tests cleanly without Postgres; CI runs them against a
+service container.
 
-## Testnet evidence (Hyperliquid, testnet only)
+---
+
+## The desk
+
+| Route | What you get |
+| --- | --- |
+| `/runs` | Start a run; list history |
+| `/runs/[id]` | Live agent stream, debate, intent, every gate check, approval ticket |
+| `/desk` | Equity, positions, open orders, fills, stale-data banner, operator controls |
+| `/history` | Runs, decisions, orders, audit trail, cost per run, latency histogram |
+| Copilot | Read the desk, then confirm writes through a card — never through text |
+
+Quality bar: loading/empty/error/disconnected/stale states, tabular numerals, non-colour
+side/PnL cues, keyboard focus, laptop width, UTC timestamps.
+
+---
+
+## Project layout
+
+```
+backend/app/           FastAPI, LangGraph agents, deterministic gate, execution, chat
+backend/tests/         pytest: contracts, gate, execution, pipeline, chat, API, evals
+frontend/app/          Next.js App Router pages + server route handlers (proxy, SSE)
+frontend/components/   desk UI: stream, ticket, kill switch, histogram, chat, data health
+config/                risk.<network>.yaml, models.yaml
+docs/                  CONTRACTS.md, TOUR.md, RESULTS.md, test report
+evals/                 25-case behavioural eval suite
+DECISIONS.md           architecture, trade-offs, chop-score definition, live bug log
+STATE.md               live project state, evidence, known gaps
+```
+
+---
+
+## Design notes
+
+- **Point-in-time is a signature, not a convention.** Every tool requires `as_of`; the filter
+  lives in SQL. The in-progress candle bucket is excluded so a historical run cannot see a
+  close that happened later.
+- **Idempotency is a schema property.** Unique keys plus `ON CONFLICT`; `cloid` is stable per
+  intent, attempts rotate only after a terminal venue state.
+- **The gate is re-run at execution.** The pass that counts is the one immediately before
+  submit, not the one from the approval.
+- **Acknowledgements are verified.** A fill ack is corroborated against `/info` before any
+  position is written; a contradiction defers and audits instead of inventing a fill.
+- **Reconciliation is a report.** Three ledgers (orders, positions, fills); adoption is a
+  separate audited operator action.
+
+More: [DECISIONS.md](DECISIONS.md) includes the architecture, the chop-score definition, the
+mainnet-unlock checklist, and a 12-row **live integration log** of real venue bugs found and
+fixed during testing.
+
+---
+
+## Testnet evidence
 
 Public **master** account (the agent signer trades on its behalf; no mainnet access):
+
 `0xf5FD0711ABc0E3e5907Cd2B20D0F3974aac877A9`
 
-A completed round trip on 2026-12-12 (verifiable through the Hyperliquid testnet API,
+A completed round trip (verifiable via the Hyperliquid testnet API,
 `{"type":"userFills","user":<address>}`):
 
 | Step | Venue ids | Detail |
 | --- | --- | --- |
-| Entry | oid `67017050220`, fill tid `315638913829913` | BTC 0.00103 @ 48155 |
+| Entry | oid `67017050220`, tid `315638913829913` | BTC 0.00103 @ 48155 |
 | Protective stop | oid `67018716088` | Stop Market trigger 47235, reduce-only |
-| Partial close | oid `67019032962`, fill tid `819982621191582` | 0.00051 @ 48207 |
+| Partial close | oid `67019032962`, tid `819982621191582` | 0.00051 @ 48207 |
 | Kill switch | — | stop cancelled, open orders 0 |
-| Flatten | — | remaining position + dust closed; account flat |
-| Reconciliation | row id 5 | orders and positions, no diffs |
+| Flatten | — | remainder + dust closed; account flat |
+| Reconciliation | row 5 | orders and positions, no diffs |
 
-Mainnet is locked by default and no mainnet order was placed. See
-`docs/TEST-REPORT-2026-12-12.md` for the full log and the two corrections.
+No mainnet order was placed. Full log and corrections: [docs/TEST-REPORT-2026-12-12.md](docs/TEST-REPORT-2026-12-12.md).
 
-## What AI helped with, and where it was wrong
+---
 
-Built with an agent team (architect / backend / UI-QA) under a shared
-`STATE.md` + `docs/CONTRACTS.md`. Two real, documented mistakes it made and we
-fixed: an over-confident "nested orderStatus" parser that read a real fill as
-`ack_unverified` (fixed with one `parse_order_status` normaliser and regression
-tests), and a cost table that billed a $0.002 run as $19 (fixed to real
-OpenRouter rates). Live testnet evidence and both corrections are in
-`docs/TEST-REPORT-2026-12-12.md`; the chop-score saturation is a known ceiling
-recorded in `STATE.md`.
+## Status and roadmap
 
-## Layout
+**Shipped:** all six capability areas above; live testnet round trip and stress matrices;
+273 backend + 36 frontend tests; 25-case free/paid evals; Docker Compose; structured logs;
+alert notifier; chat confirm cards; mainnet lock.
 
-```
-backend/app/        FastAPI, LangGraph agents, deterministic gate, execution
-backend/tests/      pytest (contracts, gate, execution, pipeline)
-frontend/app/       Next.js App Router pages + route handlers (write proxy, SSE)
-frontend/components/  desk UI (ticket, kill switch, stream, histogram)
-config/             risk.<network>.yaml, models.yaml
-docs/               CONTRACTS.md (schemas/endpoints), TOUR.md, test report
-evals/              C6 eval suite
-```
+**Known limits, stated on purpose:**
+
+- The gate's price checks still use the mainnet mark for testnet orders; execution prices
+  from the venue book, but the gate should read the **target network's** mark. This is the
+  next execution fix.
+- Mainnet locks and refuses correctly; a mainnet **account read** is not proven because no
+  mainnet key is configured.
+- Chat answers cite sources as a footer; **per-number** source links are the next step.
+- One shared operator credential; viewer/trader/admin roles are documented, not built.
+- Dependencies and Docker base images are not digest-pinned.
+- The kill switch flatten path is operator-CLI; UI/chat engage cancels orders but does not
+  flatten.
+- Free-model runs are slow on a laptop; the paid profile is the demo profile.
+
+**Next:**
+
+1. Target-network mark/book for the gate; live alert channel; lockfile.
+2. Per-number citations and a stricter grounding eval.
+3. Read-only mainnet account proof; roles/RBAC; deployment + tracing.
+4. Stretch: second venue behind the interface, replay harness, MCP server.
+
+---
+
+## Built with AI
+
+This project was built with an agent team (architect, backend, UI/QA) working against a
+shared `STATE.md` and frozen `docs/CONTRACTS.md`, with model routing driven by cost and task
+type. The useful part is not that agents wrote code; it is that **every agent claim was
+verified by a test, a live venue query, or an independent review**. Where the AI was wrong
+is documented, not hidden: a “nested orderStatus” parser that read a real fill as
+unverified, a cost table that billed a $0.002 run as $19, and a venue-identity bug that
+looked like a broken exchange. All three are in the test report and the live integration
+log, each with the regression test that now guards it.
+
+---
+
+## Disclaimer
+
+Research software. Testnet and paper only. No warranty; do not point this at real funds
+without an independent security review, key management, and the roadmap above.
