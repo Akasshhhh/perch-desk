@@ -91,7 +91,7 @@ carries its network, client order id, gate verdict, and a persisted state histor
 
 | Signal | Result |
 | --- | --- |
-| Backend tests | **273 passed** |
+| Backend tests | **287 passed** |
 | Frontend tests | **36 passed** |
 | Chat evals — free `qwen2.5:7b` | **25/25**, p50 ~15.8 s, **$0** |
 | Chat evals — paid `deepseek-v4.1-flash-1017` | **25/25**, p50 ~3.0 s, **$0.0028/run** |
@@ -278,6 +278,13 @@ A completed round trip (verifiable via the Hyperliquid testnet API,
 | Kill switch | — | stop cancelled, open orders 0 |
 | Flatten | — | remainder + dust closed; account flat |
 | Reconciliation | row 5 | orders and positions, no diffs |
+
+**Latest target-mark dry run (2026-12-13):** paid BTC run on testnet, entry
+`0.00742 @ 48000` (oid `67083426604`, tid `263781720158771`), reduce-only stop
+`47300` (oid `67084317072`), 50% cut `0.00371` (oid `67084383301`), kill cancelled
+the stop, remainder closed reduce-only (oids `67085328188`, `67085347313`) after a
+local DNS outage forced a manual recovery; account flat at 400.53. This run is what
+proved the gate now prices on the **testnet** mark and the stop rests below the fill.
 
 No mainnet order was placed. Full log and corrections: [docs/TEST-REPORT-2026-12-12.md](docs/TEST-REPORT-2026-12-12.md).
 
