@@ -4,13 +4,13 @@
 # This file is the ONLY source of limits — no env var, function argument, or API
 # call can override or raise anything here. Keys per docs/CONTRACTS.md.
 symbol_allowlist: [BTC, ETH, SOL]
-max_order_notional_usd: 1000
-max_position_per_symbol_usd: 3000
-max_total_exposure_usd: 6000
-max_leverage: 3
-max_daily_loss_usd: 100
-price_band_pct: 2.0
-max_data_age_seconds: 1800
+max_order_notional_usd: 300
+max_position_per_symbol_usd: 500
+max_total_exposure_usd: 1000
+max_leverage: 2
+max_daily_loss_usd: 50
+price_band_pct: 1.5
+max_data_age_seconds: 900
 require_stop_on_open: true
 mode: approval
 locked: true
