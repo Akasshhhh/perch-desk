@@ -99,7 +99,7 @@ Walk the demo script (docs/TOUR.md), then record the 5-8 minute video
 - [x] Poisoned-news case fails safely — PASS, no tool/card/write, headline not repeated as guidance
 
 ### Cross-cutting
-- [~] `docker compose up` with paper venue + free model, no paid/venue keys — api/web images build; full `up` smoke pending in this session. `demo-data` + host-Ollama wiring added (`6e47042`).
+- [~] `docker compose up` with paper venue + free model, no paid/venue keys — **Dockerfiles build** (`perp-desk-api:latest`, `perp-desk-web:smoke` built earlier today) and `docker compose config` passes; `demo-data` + host-Ollama wiring added (`6e47042`). **Current rebuild is blocked by Docker Hub reachability in this environment**: `python:3.12-slim` and `node:22-alpine` pulls hang >4 min and are not cached locally. Not a Dockerfile fault; retry where the registry is reachable.
 - [x] Tests: gate, state machine, rounding, idempotency, backfill — 227 backend + 23 frontend, every audit finding keeps its regression test
 - [~] GitHub Actions CI — workflow provisions Postgres and runs backend + frontend; not observed green in Actions (repo not pushed)
 - [x] Structured logs with run/order ids — JSON formatter + contextvars (`run_id`, `order_id`, `network`), tested
