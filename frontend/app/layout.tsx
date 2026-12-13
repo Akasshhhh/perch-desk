@@ -17,7 +17,9 @@ export const metadata: Metadata = {
 export const dynamic = "force-dynamic";
 
 export default async function RootLayout({ children }: { children: React.ReactNode }) {
-  const res = await apiGet<AppState>("/api/state");
+  // 1.5 s, not the 5 s default: a dead API must not stall the shell that carries
+  // the network banner and kill switch. Pages have their own loading boundary.
+  const res = await apiGet<AppState>("/api/state", 1500);
   const state = res.ok ? res.data : null;
   const now = new Date().toISOString();
   return (
