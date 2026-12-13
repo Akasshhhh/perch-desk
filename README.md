@@ -115,7 +115,7 @@ Testnet evidence (public master account and venue order ids) is in
 ### Docker (paper + free model, no venue keys)
 
 ```bash
-git clone <repo> && cd <repo>
+git clone https://github.com/Akasshhhh/perch-desk.git && cd perch-desk
 cp .env.example .env
 docker compose up --build
 make demo-data          # 30d candles/funding + news + data health
