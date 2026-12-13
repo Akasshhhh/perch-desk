@@ -53,6 +53,11 @@ async def seed_position(pool, symbol="BTC", *, size="5", mark="100", pnl="0",
         network, symbol, size, mark, mark, pnl)
 
 
+async def seed_network_mark(pool, network="testnet", symbol="BTC", at=NOW, mark="100"):
+    """The target network's own mark — the only price a testnet gate may read."""
+    await store.upsert_network_marks(pool, [(network, V, symbol, at, mark, None)])
+
+
 def reason_of(verdict, name: str) -> str:
     return next(c.reason for c in verdict.checks if c.name == name)
 
@@ -430,6 +435,73 @@ def test_mainnet_stricter_than_testnet_on_every_numeric_limit():
 def test_approval_is_the_default_mode_on_every_network():
     for net in ("paper", "testnet", "mainnet"):
         assert load_limits(net).mode == "approval"
+
+
+# --- target-network marks: a testnet order is priced on the testnet market ---
+
+
+async def test_gate_reads_target_network_mark(pool, monkeypatch):
+    """A testnet limit priced off the TESTNET mark (120) passes; against the mainnet
+    mark (100) the same limit would deviate 17% and be rejected. The verdict stores
+    the mark it actually used."""
+    monkeypatch.setattr(settings, "network", "testnet")
+    await seed_fresh(pool, close="100")                  # mainnet mark + candle
+    await seed_network_mark(pool, "testnet", mark="120")  # the testnet book
+    intent = mk_intent(order_type="limit", limit_price=Decimal("117"),
+                       stop_loss=Decimal("116"))
+    v = await run_gate(pool, intent)
+    assert v.verdict == "pass", [c.reason for c in v.checks if not c.ok]
+    assert v.mark_price == Decimal("120")
+    band = next(c for c in v.checks if c.name == "price_band")
+    assert band.ok and band.observed.startswith("2.5")
+    assert (await pool.fetchrow(
+        "SELECT mark_price FROM gate_verdicts WHERE intent_id=$1",
+        intent.intent_id))["mark_price"] == Decimal("120")
+
+
+async def test_gate_no_mainnet_fallback(pool, monkeypatch):
+    """No testnet mark -> the gate refuses on freshness. It never falls back to the
+    mainnet mark (the divergence that fired a stop on placement live)."""
+    monkeypatch.setattr(settings, "network", "testnet")
+    await seed_fresh(pool, close="100")                  # mainnet rows only
+    v = await run_gate(pool, mk_intent())
+    assert v.verdict == "reject"
+    assert "no stored market data" in reason_of(v, "data_freshness")
+    assert v.mark_price is None and v.data_ts is None
+    # a market order has no limit to band-check, so freshness is the only witness
+    assert next(c for c in v.checks if c.name == "price_band").ok
+
+
+async def test_freshness_uses_target_mark_ts_only(pool, monkeypatch):
+    """A 3h-old testnet mark is stale even next to a fresh mainnet candle: `data_ts`
+    is the mark's own timestamp, never max()ed with the candle."""
+    monkeypatch.setattr(settings, "network", "testnet")
+    stale = datetime.now(tz=UTC) - timedelta(hours=3)
+    await store.insert_candles(
+        pool, [(V, "BTC", "1h", datetime.now(tz=UTC), "99", "101", "98", "100", "10")])
+    await seed_network_mark(pool, "testnet", at=stale, mark="100")
+    v = await run_gate(pool, mk_intent())
+    assert v.verdict == "reject"
+    assert "exceeds max_data_age_seconds" in reason_of(v, "data_freshness")
+    assert v.data_ts == stale
+
+
+async def test_stop_side_exactly_at_mark_rejected(pool):
+    """Shared comparator: a stop AT the reference is already on the wrong side — it
+    fires on the next tick. The gate and the executor agree on this boundary."""
+    await seed_fresh(pool)                               # paper mark 100
+    v = await run_gate(pool, mk_intent(stop_loss=Decimal("100")))
+    assert v.verdict == "reject"
+    assert "stop_side" in reason_of(v, "stop_side")
+
+
+async def test_reduce_only_skips_stop_side(pool):
+    """A reduce-only order carries no protective stop, so its stop_loss is inert."""
+    await seed_fresh(pool)
+    await seed_position(pool, size="5", mark="100")
+    v = await run_gate(pool, mk_intent(side="sell", reduce_only=True,
+                                       stop_loss=Decimal("110")))
+    assert next(c for c in v.checks if c.name == "stop_side").ok
 
 
 # --- pipeline wiring: the runner gates after the PM, and only the runner ---

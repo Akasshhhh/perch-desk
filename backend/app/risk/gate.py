@@ -19,6 +19,7 @@ from app.config import settings
 from app.contracts import GateCheck, GateVerdict, Network, OrderIntent
 from app.risk.audit import audit
 from app.risk.limits import RiskLimits, load_limits
+from app.risk.stops import stop_is_wrong_side
 
 MIN_NOTIONAL_USD = Decimal("10")  # venue minimum order notional, not per-network
 # The venue's lot per symbol (its meta: BTC 5, ETH 4, SOL 2 size decimals). The gate
@@ -53,21 +54,41 @@ class GateContext:
 
 async def gather(pool: asyncpg.Pool, symbol: str, network: str,
                  as_of: datetime) -> GateContext:
-    """Point-in-time market reads (ts <= as_of) + current state for the network."""
+    """Point-in-time market reads (ts <= as_of) + current state for the network.
+
+    The price checks use the mark of the NETWORK the order targets:
+    * testnet -> `network_marks` (that network's own public snapshot). It never falls
+      back to the mainnet mark: a divergent mainnet mark is what put a 1% stop where
+      the testnet book never traded and made it fire on placement.
+    * mainnet -> `mark_prices` (public mainnet marks, which ARE the target).
+    * paper   -> `mark_prices` with the candle-close fallback (the simulator fills
+      against live marks; no key, no venue).
+
+    `data_ts` is the target mark's timestamp ALONE. It is never `max()`ed with a
+    fresh mainnet candle: that would let a stale testnet mark pass freshness behind a
+    candle the testnet book never saw.
+    """
     async with pool.acquire() as conn:
         kill = await conn.fetchval(
             "SELECT engaged FROM kill_switch WHERE network=$1", network)
         unlocked = await conn.fetchval(
             "SELECT EXISTS (SELECT 1 FROM network_unlocks "
             "WHERE network=$1 AND expires_at > now())", network)
-        mark_row = await conn.fetchrow(
-            """SELECT mark_price, ts FROM mark_prices
-               WHERE venue=$1 AND symbol=$2 AND ts<=$3
-               ORDER BY ts DESC LIMIT 1""", settings.venue, symbol, as_of)
-        candle = await conn.fetchrow(
-            """SELECT close, ts FROM candles
-               WHERE venue=$1 AND symbol=$2 AND interval='1h' AND ts<=$3
-               ORDER BY ts DESC LIMIT 1""", settings.venue, symbol, as_of)
+        if network == "testnet":
+            mark_row = await conn.fetchrow(
+                """SELECT mark_price, ts FROM network_marks
+                   WHERE network=$1 AND venue=$2 AND symbol=$3 AND ts<=$4
+                   ORDER BY ts DESC LIMIT 1""", network, settings.venue, symbol, as_of)
+            candle = None
+        else:
+            mark_row = await conn.fetchrow(
+                """SELECT mark_price, ts FROM mark_prices
+                   WHERE venue=$1 AND symbol=$2 AND ts<=$3
+                   ORDER BY ts DESC LIMIT 1""", settings.venue, symbol, as_of)
+            candle = await conn.fetchrow(
+                """SELECT close, ts FROM candles
+                   WHERE venue=$1 AND symbol=$2 AND interval='1h' AND ts<=$3
+                   ORDER BY ts DESC LIMIT 1""", settings.venue, symbol, as_of)
         pos = await conn.fetchrow(
             """SELECT size, mark_price FROM positions
                WHERE network=$1 AND symbol=$2""", network, symbol)
@@ -92,11 +113,18 @@ async def gather(pool: asyncpg.Pool, symbol: str, network: str,
                 WHERE f.network = $1 AND o.reduce_only
                   AND f.ts >= date_trunc('day', now())""", network)
 
-    mark = mark_row["mark_price"] if mark_row else candle["close"] if candle else None
-    ts = max((r["ts"] for r in (mark_row, candle) if r is not None), default=None)
+    if mark_row is not None:
+        mark, ts = mark_row["mark_price"], mark_row["ts"]
+    elif network == "paper" and candle is not None:
+        # Paper only: the simulator has no venue book, so the last close stands in
+        # when no mark snapshot exists. Testnet/mainnet never use a candle here.
+        mark, ts = candle["close"], candle["ts"]
+    else:
+        mark, ts = None, None
     return GateContext(
         kill_engaged=bool(kill),
         mark=mark, data_ts=ts,
+
         pos_size=pos["size"] if pos else Decimal(0),
         pos_mark=pos["mark_price"] if pos else None,
         total_exposure=agg["exposure"], total_unrealized=agg["pnl"],
@@ -278,8 +306,10 @@ def evaluate(intent: OrderIntent, lim: RiskLimits, ctx: GateContext,
         buy = intent.side == "buy"
         refs = [("mark", ref)] + ([("limit", intent.limit_price)]
                                   if intent.limit_price is not None else [])
+        # Shared comparator with the executor: a stop AT the reference is already on
+        # the wrong side (it fires on the next tick).
         wrong = [f"{name} {px}" for name, px in refs
-                 if (intent.stop_loss >= px if buy else intent.stop_loss <= px)]
+                 if stop_is_wrong_side(intent.side.value, intent.stop_loss, px)]
         c.append(_check("stop_side", not wrong,
                         f"stop {intent.stop_loss} vs {ref}",
                         f"stop {'below' if buy else 'above'} the "

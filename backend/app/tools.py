@@ -77,6 +77,31 @@ async def mark_prices(pool: asyncpg.Pool, symbol: str, *, as_of: datetime,
     ]
 
 
+async def latest_mark(pool: asyncpg.Pool, symbol: str, *, as_of: datetime,
+                      network: str = "paper") -> dict | None:
+    """The newest mark for the NETWORK an order targets, at or before as_of.
+
+    testnet reads `network_marks` (that network's own snapshot); paper/mainnet read
+    the public mainnet `mark_prices` (paper fills against live marks). No fallback
+    across networks: a missing testnet mark is None, and the gate's freshness check
+    is what rejects it.
+    """
+    if network == "testnet":
+        row = await pool.fetchrow(
+            """SELECT ts, mark_price, oracle_price FROM network_marks
+               WHERE network=$1 AND venue=$2 AND symbol=$3 AND ts<=$4
+               ORDER BY ts DESC LIMIT 1""", network, settings.venue, symbol, as_of)
+    else:
+        row = await pool.fetchrow(
+            """SELECT ts, mark_price, oracle_price FROM mark_prices
+               WHERE venue=$1 AND symbol=$2 AND ts<=$3 ORDER BY ts DESC LIMIT 1""",
+            settings.venue, symbol, as_of)
+    if row is None:
+        return None
+    return {"ts": row["ts"].isoformat(), "mark_price": _dec(row["mark_price"]),
+            "oracle_price": _dec(row["oracle_price"])}
+
+
 async def orderbook(pool: asyncpg.Pool, symbol: str, *, as_of: datetime,
                     limit: int = 1) -> list[dict]:
     rows = await pool.fetch(
