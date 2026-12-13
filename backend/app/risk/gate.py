@@ -21,6 +21,7 @@ from app.risk.audit import audit
 from app.risk.limits import RiskLimits, load_limits
 
 MIN_NOTIONAL_USD = Decimal("10")  # venue minimum order notional, not per-network
+NOTIONAL_QUANTUM = Decimal("0.01")  # a close's notional is rounded to the cent
 
 # The ordered gate checks. The chat confirm card shows this list verbatim, and a
 # test asserts `evaluate` still emits exactly these names (no drift between what
@@ -105,6 +106,26 @@ def _check(name: str, ok: bool, observed: str, limit: str,
     return GateCheck(name=name, ok=ok, observed=observed, limit=limit, reason=reason)
 
 
+def _reduces_position(intent: OrderIntent, ctx: GateContext) -> bool:
+    """True when a reduce-only order can only cut the open position, never add.
+
+    The venue itself accepts a reduce-only close below its minimum notional — the
+    minimum exists to stop *new* exposure. Applying it to a close strands risk on
+    the book (live: two 50% cuts of 0.0161 ETH left 0.0001 / $0.15, and the gate
+    then refused to close it). Size is bounded by the position value at the gate's
+    mark, plus one cent for the notional being rounded to cents on the way in; a
+    stale mark can only narrow this exemption, never widen the position.
+    """
+    if not intent.reduce_only or ctx.pos_size == 0:
+        return False
+    opposite = (ctx.pos_size > 0 and intent.side == "sell") or \
+               (ctx.pos_size < 0 and intent.side == "buy")
+    mark = ctx.mark or ctx.pos_mark
+    if not opposite or not mark:
+        return False
+    return intent.notional_usd <= abs(ctx.pos_size) * mark + NOTIONAL_QUANTUM
+
+
 def evaluate(intent: OrderIntent, lim: RiskLimits, ctx: GateContext,
              now: datetime | None = None) -> GateVerdict:
     """All 12 checks, every one producing a GateCheck row; any failure rejects."""
@@ -133,10 +154,15 @@ def evaluate(intent: OrderIntent, lim: RiskLimits, ctx: GateContext,
                     None if ok else
                     f"symbol_allowlist: {intent.symbol} not in allowlist"))
 
-    # 4. order notional within max and at/above venue minimum
-    ok = MIN_NOTIONAL_USD <= n <= lim.max_order_notional_usd
+    # 4. order notional within max; the venue MINIMUM applies only to an order that
+    # can ADD exposure. A reduce-only close of a dust remainder is a safety action —
+    # the venue accepts it, so the gate must not be the thing that strands it. The
+    # max cap is unchanged: no close is exempt from it (a $2001 reduce-only fails).
+    reducing = _reduces_position(intent, ctx)
+    ok = (reducing or MIN_NOTIONAL_USD <= n) and n <= lim.max_order_notional_usd
     c.append(_check("order_notional", ok, str(n),
-                    f"{MIN_NOTIONAL_USD} <= n <= {lim.max_order_notional_usd}",
+                    f"{'any (reduce-only close)' if reducing else MIN_NOTIONAL_USD} <= n "
+                    f"<= {lim.max_order_notional_usd}",
                     None if ok else (
                         f"order_notional: {n} above max_order_notional_usd "
                         f"{lim.max_order_notional_usd}" if n > lim.max_order_notional_usd else

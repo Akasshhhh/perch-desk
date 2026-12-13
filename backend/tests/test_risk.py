@@ -108,6 +108,39 @@ async def test_notional_above_max_and_below_venue_minimum_reject(pool):
     assert "venue minimum" in reason_of(tiny, "order_notional")
 
 
+async def test_a_dust_reduce_only_close_is_not_blocked_by_the_venue_minimum(pool):
+    """Live: 0.0001 ETH (~$0.15) left after two 50% cuts, and the gate refused it —
+    `order_notional: 0.15 below venue minimum 10`. A close reduces risk and the
+    venue accepts it, so the gate must not be what strands it."""
+    await seed_fresh(pool, symbol="ETH", close="1500")
+    await seed_position(pool, symbol="ETH", size="0.0001", mark="1500")
+    v = await run_gate(pool, mk_intent(symbol="ETH", side="sell", reduce_only=True,
+                                       notional_usd=Decimal("0.15")))
+    assert v.verdict == "pass", v.reasons
+    check = next(c for c in v.checks if c.name == "order_notional")
+    assert check.ok and "reduce-only" in check.limit
+
+    # the exemption is for REDUCING orders only: a reduce-only order that would add
+    # to the position is still refused, and does not sneak past the minimum
+    add = await run_gate(pool, mk_intent(symbol="ETH", side="buy", reduce_only=True,
+                                         notional_usd=Decimal("0.15")))
+    assert add.verdict == "reject"
+    assert "adds to the open position" in reason_of(add, "reduce_only_increase")
+    assert "venue minimum" in reason_of(add, "order_notional")
+
+
+async def test_a_reduce_only_close_above_the_max_is_still_refused(pool, monkeypatch):
+    """Closing risk is not a licence to break the cap: testnet's max is $2000."""
+    monkeypatch.setattr(settings, "network", "testnet")
+    await seed_fresh(pool, symbol="ETH", close="1500")
+    await seed_position(pool, symbol="ETH", size="2", mark="1500", network="testnet")
+    v = await run_gate(pool, mk_intent(symbol="ETH", side="sell", reduce_only=True,
+                                       notional_usd=Decimal("2001")))
+    assert v.verdict == "reject"
+    assert "max_order_notional_usd" in reason_of(v, "order_notional")
+    assert next(c for c in v.checks if c.name == "order_notional").ok is False
+
+
 async def test_position_cap_rejects(pool):
     await seed_fresh(pool)
     # 150 units * mark 100 = 15000 pos notional; +500 order > 15000 cap
