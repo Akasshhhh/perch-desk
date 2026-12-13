@@ -159,7 +159,13 @@ class OpenAICompatProvider:
         data = r.json()
         u = data.get("usage") or {}
         t_in, t_out = u.get("prompt_tokens", 0), u.get("completion_tokens", 0)
-        return (data["choices"][0]["message"]["content"],
+        choices = data.get("choices") or []
+        msg = (choices[0].get("message") if choices else None) or {}
+        # A reasoning model can return content=null (or no choices) when it spends
+        # the budget on reasoning; the repair loop handles "" as invalid, but a
+        # raw None used to crash on .strip().
+        text = msg.get("content") or ""
+        return (text,
                 Usage(t_in, t_out, t_in / 1000 * self.cost_in + t_out / 1000 * self.cost_out))
 
     async def complete(self, role: str, schema: type[BaseModel],
