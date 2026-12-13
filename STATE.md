@@ -76,8 +76,9 @@ Record the 5-8 minute demo using .opencode/notes/DEMO-SCRIPT.md
 - [x] Tick/lot/min-notional/nonce handling — 5 sig figs, `6-szDecimals` decimals, floor then min-notional re-check, per-symbol lock
 - [x] Reduce-only trigger stops resting on venue — separate `order_role='stop'` row, own cloid, parent link, sized to filled
 - [x] Latency p50/p95 stored and reported — `latency_samples` + `GET /api/exec/latency`; honest percentiles need intra-hour live runs
+- [x] Gate price checks use the target network — `network_marks` (testnet public mark, no mainnet fallback), trader grounded on `target_mark`, wrong-side stops re-anchored to the fill
 - [x] Testnet: open with stop, partial close, kill switch, restart reconciled — **LIVE** on master `0xf5fd…` (agent signer): entry oid `67017050220` / tid `315638913829913` @ 48155 with a venue Stop Market trigger 47235 reduce-only oid `67018716088`; leverage set 1x; partial close oid `67019032962` / tid `819982621191582`; kill `--apply` cancelled the stop (open orders 0); reconcile id 5 clean; remainder + dust flattened → positions `[]`, open orders `0`. Process-kill-mid-order is covered by the recovery/attempt-rotation tests, not a live kill.
-- [ ] Mainnet profile: reads account, refuses to trade while locked — refuse-while-locked proven with zero keys; account read pending a mainnet key (deliberately not configured)
+- [x] Mainnet profile: reads account, refuses to trade while locked — refuse-while-locked proven with zero keys; read-only account CLI (`python -m app.exec.account --network mainnet --address …`) uses `/info` only, no signer. No mainnet key configured.
 
 ### C5 — Web app
 - [x] Next.js App Router + TypeScript + SSE — `frontend/`, SSE relay `/api/stream/[run_id]`, DB-polling stream with heartbeat; verified `npm run build`
@@ -173,7 +174,9 @@ Record the 5-8 minute demo using .opencode/notes/DEMO-SCRIPT.md
 52. Login/chat throttles are per-process in-memory (N replicas → N×); keys on `x-forwarded-for` first hop.
 53. Supply chain: Python/Node deps use `>=` ranges and Docker base tags are not digest-pinned; lockfile/digests are post-demo work.
 54. Compose keeps documented `change-me` demo defaults (localhost binds only); replace before port 3000 leaves the machine.
-55. C1 OI history is not backfilled (venue exposes none), so the chop OI term stays 0 until the live feed accumulates; funding/range/flips still drive the score.
+55. Local DNS resolver failed during the target-mark dry run (public DNS worked; the venue was reachable by IP). The position was closed with an audited reduce-only IOC after recovery. Use a stable network for the video; the app behavior was correct.
+56. 19 local commits (target marks, risk sizing, order role, CI branch, docs) are **not pushed** yet; CI cannot be observed green until they are.
+57. C1 OI history is not backfilled (venue exposes none), so the chop OI term stays 0 until the live feed accumulates; funding/range/flips still drive the score.
 
 ## Decisions This Session
 
