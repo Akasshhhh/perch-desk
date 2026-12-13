@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
+from pydantic import ValidationError
 
 from app.agents.persist import insert_agent_output, insert_decision, insert_run
 from app.agents.providers import (
@@ -17,7 +18,7 @@ from app.agents.providers import (
 from app.agents.runner import run_one
 from app.agents.scoring import compute_outcome, score_due
 from app.config import settings
-from app.contracts import AnalystReport
+from app.contracts import AnalystReport, TraderPlan
 from app.market import store
 
 T0 = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
@@ -168,6 +169,31 @@ async def test_score_due_fills_decision_and_feeds_pm_memory(pool):
     # the pm_memory view now carries the scored outcome
     mem = await pool.fetch("SELECT * FROM pm_memory WHERE run_id=$1", run_id)
     assert len(mem) == 1 and float(mem[0]["pnl_usd"]) == pytest.approx(96.2)
+
+
+# --- (h) regression: the trader schema must DEMAND every trade field ---------
+# Live paid evidence (DeepSeek, strict json_schema): `action=order` omitted
+# `notional_usd` and `leverage` twice because those fields had `default=None`, so
+# they left the JSON Schema `required` list and the model was free to drop them.
+
+def test_trader_plan_schema_requires_every_trade_field():
+    required = set(TraderPlan.model_json_schema()["required"])
+    assert {"side", "notional_usd", "order_type", "leverage", "stop_loss",
+            "thesis", "invalidation"} <= required, sorted(required)
+    # a value plan still validates end to end
+    plan = TraderPlan(action="order", side="buy", notional_usd="500",
+                      order_type="market", limit_price=None, leverage="2",
+                      stop_loss="95", take_profit="106", thesis="trend intact",
+                      invalidation="close below stop")
+    assert plan.notional_usd == Decimal("500") and plan.leverage == Decimal("2")
+    # the exact live failure is still refused: action=order must carry the numbers
+    with pytest.raises(ValidationError):
+        TraderPlan(action="order", side="buy", order_type="market", limit_price=None,
+                   stop_loss="95", take_profit=None, thesis="trend intact",
+                   invalidation="close below stop")
+    # no_trade stays explicit and carries the keys as nulls
+    flat = TraderPlan(action="no_trade", reason="chop high").model_dump()
+    assert flat["action"] == "no_trade" and flat["side"] is None
 
 
 # --- (g) full-pipeline smoke: FakeProvider BTC run end to end ---
