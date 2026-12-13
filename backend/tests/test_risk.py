@@ -110,15 +110,16 @@ async def test_notional_above_max_and_below_venue_minimum_reject(pool):
 
 async def test_a_dust_reduce_only_close_is_not_blocked_by_the_venue_minimum(pool):
     """Live: 0.0001 ETH (~$0.15) left after two 50% cuts, and the gate refused it —
-    `order_notional: 0.15 below venue minimum 10`. A close reduces risk and the
-    venue accepts it, so the gate must not be what strands it."""
+    `order_notional: 0.15 below venue minimum 10`. A close that takes the WHOLE
+    remainder reduces risk and the venue accepts it, so the gate must not be what
+    strands it."""
     await seed_fresh(pool, symbol="ETH", close="1500")
     await seed_position(pool, symbol="ETH", size="0.0001", mark="1500")
     v = await run_gate(pool, mk_intent(symbol="ETH", side="sell", reduce_only=True,
                                        notional_usd=Decimal("0.15")))
     assert v.verdict == "pass", v.reasons
     check = next(c for c in v.checks if c.name == "order_notional")
-    assert check.ok and "reduce-only" in check.limit
+    assert check.ok and "closes the whole position" in check.limit
 
     # the exemption is for REDUCING orders only: a reduce-only order that would add
     # to the position is still refused, and does not sneak past the minimum
@@ -127,6 +128,27 @@ async def test_a_dust_reduce_only_close_is_not_blocked_by_the_venue_minimum(pool
     assert add.verdict == "reject"
     assert "adds to the open position" in reason_of(add, "reduce_only_increase")
     assert "venue minimum" in reason_of(add, "order_notional")
+
+
+async def test_a_sub_ten_partial_close_rejects_at_the_venue_minimum(pool):
+    """Live: the venue enforces $10 on a PARTIAL reduce-only close too — it rejected a
+    $5.38 half cut. Only a close that takes the whole remainder is exempt, so a
+    partial cut this small must be refused by the gate (close all, or size up)."""
+    await seed_fresh(pool, symbol="ETH", close="1500")
+    await seed_position(pool, symbol="ETH", size="0.0072", mark="1500")   # $10.80 open
+    v = await run_gate(pool, mk_intent(symbol="ETH", side="sell", reduce_only=True,
+                                       notional_usd=Decimal("5.38")))     # 0.0036 left
+    assert v.verdict == "reject"
+    assert reason_of(v, "order_notional") == (
+        "order_notional: below venue minimum for a partial close; close all or "
+        "increase size")
+    # the same position closed ALL still passes, and a $10.01+ partial passes
+    whole = await run_gate(pool, mk_intent(symbol="ETH", side="sell", reduce_only=True,
+                                           notional_usd=Decimal("10.80")))
+    assert whole.verdict == "pass", whole.reasons
+    big = await run_gate(pool, mk_intent(symbol="ETH", side="sell", reduce_only=True,
+                                         notional_usd=Decimal("10.50")))
+    assert big.verdict == "pass", big.reasons
 
 
 async def test_a_reduce_only_close_above_the_max_is_still_refused(pool, monkeypatch):

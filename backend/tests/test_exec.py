@@ -1971,17 +1971,32 @@ async def test_a_close_all_is_still_the_whole_position_at_a_drifted_mark(pool):
 
 async def test_two_half_cuts_then_a_close_all_leaves_no_lot_behind(pool):
     """The live sequence: 0.0161 -> 0.0081 -> 0.0041, and the last close sat below the
-    venue minimum (so the gate and the executor both refused it). Each step is the
-    real chat card sizing, and the last one must flatten."""
+    venue minimum. The first half cut is a real order; the second is now refused by
+    the gate (the venue enforces $10 on a PARTIAL close), so the only way out is the
+    close-all, and it must flatten exactly."""
     from app.chat import confirm as chat_confirm
 
     await pool.execute(
         """INSERT INTO positions (network, symbol, size, entry_price, mark_price)
            VALUES ($1,'ETH',0.0161,1500,1500)""", NET)
     venue = FakeVenue(sz_decimals=4, no_price=True)
-    for fraction in ("0.5", "0.5", "1"):
+    for fraction, outcome in (("0.5", "ok"), ("0.5", "rejected_by_gate"),
+                              ("1", "ok")):
         card = await chat_confirm.summary(
             pool, "cut_position", {"symbol": "ETH", "fraction": fraction}, network=NET)
+        if outcome == "rejected_by_gate":
+            run_id = await insert_run(pool, as_of=datetime.now(tz=UTC), symbol="ETH",
+                                      network=NET, model_profile="test")
+            intent = mk_intent(run_id=run_id, as_of=datetime.now(tz=UTC), symbol="ETH",
+                               notional_usd=Decimal(card["notional_estimate_usd"]),
+                               side="sell", reduce_only=True, price="1510")
+            await insert_agent_output(pool, run_id, role="trader", stage="intent",
+                                      model="test", content=intent.model_dump(),
+                                      usage=Usage())
+            verdict = await gate(pool, intent)
+            assert verdict.verdict == "reject"
+            assert "below venue minimum for a partial close" in " ".join(verdict.reasons)
+            continue
         _run_id, intent = await seed_run(
             pool, symbol="ETH", notional=card["notional_estimate_usd"], side="sell",
             reduce_only=True, price="1510")     # seed_run asserts the gate passes
@@ -1989,8 +2004,9 @@ async def test_two_half_cuts_then_a_close_all_leaves_no_lot_behind(pool):
         assert res.status == "executed", (fraction, res.reason)
         assert res.state == "filled", (fraction, res.state)
 
-    # the last two closes were below the venue minimum — allowed for a close only
-    assert venue.submits[-1].size * venue.submits[-1].price < Decimal("10")
+    # the half cut sends the lot asked for (0.0080, not a shaved 0.0079) and the
+    # close-all sends the whole remainder — no lot left behind
+    assert [s.size for s in venue.submits] == [Decimal("0.0080"), Decimal("0.0081")]
     assert await pool.fetchval(
         "SELECT size FROM positions WHERE network=$1 AND symbol='ETH'", NET) == 0
 

@@ -21,7 +21,10 @@ from app.risk.audit import audit
 from app.risk.limits import RiskLimits, load_limits
 
 MIN_NOTIONAL_USD = Decimal("10")  # venue minimum order notional, not per-network
-NOTIONAL_QUANTUM = Decimal("0.01")  # a close's notional is rounded to the cent
+# The venue's lot per symbol (its meta: BTC 5, ETH 4, SOL 2 size decimals). The gate
+# restates the static venue rules it enforces — exactly as it does for
+# MIN_NOTIONAL_USD — so it never needs the execution adapter to state its own check.
+LOT_SIZE = {"BTC": Decimal("0.00001"), "ETH": Decimal("0.0001"), "SOL": Decimal("0.01")}
 
 # The ordered gate checks. The chat confirm card shows this list verbatim, and a
 # test asserts `evaluate` still emits exactly these names (no drift between what
@@ -106,24 +109,36 @@ def _check(name: str, ok: bool, observed: str, limit: str,
     return GateCheck(name=name, ok=ok, observed=observed, limit=limit, reason=reason)
 
 
-def _reduces_position(intent: OrderIntent, ctx: GateContext) -> bool:
-    """True when a reduce-only order can only cut the open position, never add.
+def _close_size(intent: OrderIntent, ctx: GateContext) -> Decimal | None:
+    """The size this reduce-only order would cut, or None when it does not reduce.
 
-    The venue itself accepts a reduce-only close below its minimum notional — the
-    minimum exists to stop *new* exposure. Applying it to a close strands risk on
-    the book (live: two 50% cuts of 0.0161 ETH left 0.0001 / $0.15, and the gate
-    then refused to close it). Size is bounded by the position value at the gate's
-    mark, plus one cent for the notional being rounded to cents on the way in; a
-    stale mark can only narrow this exemption, never widen the position.
+    The venue's minimum exists to stop *new* exposure, but live it also enforces
+    $10 on a PARTIAL reduce-only close — only an order that closes the WHOLE
+    remaining position is exempt (two 50% cuts of 0.0161 ETH left 0.0001 the gate
+    then had to let through). Size is the notional at the gate mark, and a stale
+    mark can only narrow this, never grow the position.
     """
     if not intent.reduce_only or ctx.pos_size == 0:
-        return False
+        return None
     opposite = (ctx.pos_size > 0 and intent.side == "sell") or \
                (ctx.pos_size < 0 and intent.side == "buy")
     mark = ctx.mark or ctx.pos_mark
     if not opposite or not mark:
+        return None
+    return intent.notional_usd / mark
+
+
+def _closes_position(intent: OrderIntent, ctx: GateContext) -> bool:
+    """True when a reduce-only order covers the ENTIRE open position.
+
+    "Entire" means no lot is left behind: the implied size is within one lot of
+    `abs(pos_size)`. Anything smaller is a partial close, and a sub-$10 one is
+    refused — the venue rejects it, so the gate must not pass it.
+    """
+    size = _close_size(intent, ctx)
+    if size is None:
         return False
-    return intent.notional_usd <= abs(ctx.pos_size) * mark + NOTIONAL_QUANTUM
+    return size >= abs(ctx.pos_size) - LOT_SIZE.get(intent.symbol, Decimal(0))
 
 
 def evaluate(intent: OrderIntent, lim: RiskLimits, ctx: GateContext,
@@ -154,18 +169,22 @@ def evaluate(intent: OrderIntent, lim: RiskLimits, ctx: GateContext,
                     None if ok else
                     f"symbol_allowlist: {intent.symbol} not in allowlist"))
 
-    # 4. order notional within max; the venue MINIMUM applies only to an order that
-    # can ADD exposure. A reduce-only close of a dust remainder is a safety action —
-    # the venue accepts it, so the gate must not be the thing that strands it. The
-    # max cap is unchanged: no close is exempt from it (a $2001 reduce-only fails).
-    reducing = _reduces_position(intent, ctx)
-    ok = (reducing or MIN_NOTIONAL_USD <= n) and n <= lim.max_order_notional_usd
+    # 4. order notional within max. The venue MINIMUM binds everything that can ADD
+    # exposure AND a partial close (live: the venue rejected a $5.38 partial
+    # reduce-only). Only an order that closes the WHOLE remaining position is exempt:
+    # the venue accepts that one however small, and refusing it would strand dust the
+    # desk can never flatten. The max cap is unchanged: a $2001 close still fails.
+    close_all = _closes_position(intent, ctx)
+    reducing = _close_size(intent, ctx) is not None
+    ok = (close_all or MIN_NOTIONAL_USD <= n) and n <= lim.max_order_notional_usd
     c.append(_check("order_notional", ok, str(n),
-                    f"{'any (reduce-only close)' if reducing else MIN_NOTIONAL_USD} <= n "
-                    f"<= {lim.max_order_notional_usd}",
+                    f"{'any (closes the whole position)' if close_all else MIN_NOTIONAL_USD} "
+                    f"<= n <= {lim.max_order_notional_usd}",
                     None if ok else (
                         f"order_notional: {n} above max_order_notional_usd "
                         f"{lim.max_order_notional_usd}" if n > lim.max_order_notional_usd else
+                        "order_notional: below venue minimum for a partial close; "
+                        "close all or increase size" if reducing else
                         f"order_notional: {n} below venue minimum {MIN_NOTIONAL_USD}")))
 
     # 5. per-symbol position cap (reduce-only never adds)
