@@ -155,3 +155,19 @@ independent audit, not by the eval — which is exactly why the eval now pins th
   Treat the free p50 as "this machine, this minute"; the paid p50 is the meaningful
   one.
 - The daily-loss/realised-PnL extensions still belong to the gate (State watch #9).
+
+## Order latency (testnet)
+
+`latency_samples` for testnet (43 samples): **p50 6.07 s**, **p95 69.7 s**.
+The p95 is dominated by one stale-mark outlier (a mark-aged sample from the
+stress matrix); the first-send venue round trip is sub-second after the gate and
+approval work. On paper and in the paid demo path, order ack p50 is a few
+seconds; treat the p95 as "includes a stale-data sample", not venue RTT.
+
+## Total LLM spend
+
+Cost-corrected run cost across recorded runs: **$0.0486** (118 runs; includes
+free local runs at $0). Eval spend: **$0.0028** per paid suite. Total validation
+spend is **under $0.10**. The `$19.16` total in the `runs` table is a pre-fix
+accounting artifact (stale Groq per-1K rates applied to one early run), not a
+billed amount; the fix and the live evidence are in the test report.
