@@ -210,20 +210,42 @@ Execution invariants:
   ceiling and the price band is still checked.
 * A **reduce-only close is sized from the position, not from the notional**: when
   the intent covers the whole position at the position's own mark, the order size
-  is the position floored to the lot (`close_all`), and a partial cut is floored to
-  `abs(position) * fraction`. `floor(notional / price)` is never the size of a
-  close — a notional rounded to cents floors one lot short, and `n x 50%` twice
-  plus that floor is what left 0.0001 ETH of dust live. The gated notional is
-  therefore not the ceiling for a close: the position is, which the gate already
-  exempts from the position/exposure caps because reduce-only cannot add exposure.
-* The **venue minimum notional applies only to an order that can add exposure.**
-  Gate check `order_notional` skips the $10 floor for a reduce-only order that
-  reduces (side opposite the open position, notional ≤ the position value at the
-  gate mark + one cent), and the executor skips its post-floor
-  `check_min_notional` for the same order. The max-notional cap still binds (a
+  is the position floored to the lot (`close_all`), and a **partial cut is
+  `floor(abs(position) * fraction)`** where `fraction = notional / (abs(position) *
+  position mark)`, capped at 1. `floor(notional / price)` is never the size of a
+  close — a notional rounded to cents floors one lot short, and a gate mark that
+  drifted above the position's own mark shaved a whole lot off a half cut (0.18 for
+  0.19). The gated notional is therefore not the ceiling for a close: the position
+  is, so the post-floor notional shrink is skipped for **every** reduce-only order
+  (not just a close-all), and the gate exempts reduce-only from the
+  position/exposure caps because it cannot add exposure.
+* The **venue minimum notional applies to everything that can add exposure AND to a
+  partial close.** Gate check `order_notional` skips the $10 floor only for a
+  reduce-only order that closes the **whole** remaining position (side opposite the
+  open position and an implied size within one lot of `abs(position)`). Live, the
+  venue rejected a $5.38 half cut: it enforces $10 on a partial reduce-only close
+  and only accepts a sub-$10 order when that order closes the whole remainder. A
+  sub-$10 partial close is rejected with
+  `order_notional: below venue minimum for a partial close; close all or increase
+  size`, and the executor skips its post-floor `check_min_notional` only for a
+  reduce-only order with a position to reduce. The max-notional cap still binds (a
   $2001 reduce-only close fails), and a reduce-only order that would add exposure
-  is still rejected by `reduce_only_increase`. A dust close is a safety action: the
-  venue accepts it, so the desk must not be the thing that strands it.
+  is still rejected by `reduce_only_increase`. A full dust close is a safety
+  action: the venue accepts it, so the desk must not be the thing that strands it.
+* **Gate check `stop_side`**: an opening order's protective stop must sit on the
+  correct side — a buy stop strictly below the gate mark **and** below the limit
+  price when one is given, a sell stop strictly above both. Otherwise the order is
+  rejected with `stop_side: stop is on the wrong side of the market`. A "long" whose
+  stop is above the entry fires the instant it rests, and the mainnet mark /
+  testnet book divergence turns that into an immediate unintended exit. Reduce-only
+  orders never carry a protective stop, so the check is a pass for them.
+* **A hung SDK call is bounded**: `HyperliquidVenue` wraps the SDK `place_order` /
+  `cancel_by_cloid` thread in `asyncio.wait_for` with `VENUE_SUBMIT_TIMEOUT_S`
+  (default 30 s). On expiry the adapter raises `SubmitTimeout`, which is
+  deliberately not a `TimeoutError`/`VenueError`: the worker thread may still land
+  the order, so the executor takes the conservative recovery path — ask the venue by
+  cloid, write an `exec_deferred` audit, keep the row and its cloid (no expire, no
+  resubmit; the unique live-entry index refuses a second order).
 * Chat `cut_position` rounds its notional **up** to the cent (`ROUND_CEILING`) so
   the executor's arithmetic cannot shave a lot; `fraction: 1` is a close-all and
   targets the whole floored position. A position above the network's

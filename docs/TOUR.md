@@ -111,8 +111,8 @@ Every important function in the project, with its purpose. **Each slice appends 
 - `load_limits` — `limits.py:47` — loads the ACTIVE network's limits (`settings.network`) into a **frozen dataclass**: the yaml file is the only source, and frozen means nothing can patch a loaded limit in flight. Mainnet is stricter than testnet on every numeric limit AND carries `locked: true`.
 
 ### Deterministic gate — `app/risk/gate.py` *(zero LLM, zero network)*
-- `evaluate` — `gate.py:82` — all **12 checks**, each producing a `GateCheck` (name, ok, observed, limit, reason): kill switch, network lock, symbol allowlist, order notional (max; the $10 venue minimum only for an order that can ADD exposure — a reduce-only close of a dust remainder is exempt), per-symbol position cap, total exposure cap, leverage, daily loss, limit/mark price band, data freshness, mandatory stop on open, reduce-only can't increase exposure. Any failure → `reject` with reasons.
-- `_reduces_position` — `gate.py` — the close test behind that exemption: reduce-only, side opposite the open position, notional ≤ the position value at the gate mark (+1¢ for the notional's cent rounding). Live: 0.0001 ETH (~$0.15) left by two 50% cuts was refused `order_notional: 0.15 below venue minimum 10` — a close is a safety action, not a new position.
+- `evaluate` — `gate.py:82` — all **13 checks**, each producing a `GateCheck` (name, ok, observed, limit, reason): kill switch, network lock, symbol allowlist, order notional (max; the $10 venue minimum binds everything that adds exposure AND a partial close — only an order that closes the WHOLE remaining position is exempt), per-symbol position cap, total exposure cap, leverage, daily loss, limit/mark price band, data freshness, mandatory stop on open, stop on the correct side of the market, reduce-only can't increase exposure. Any failure → `reject` with reasons.
+- `_close_size` / `_closes_position` — `gate.py` — the close test behind that exemption: reduce-only, side opposite the open position, and an implied size within one lot of `abs(position)`. Live: 0.0001 ETH (~$0.15) left by two 50% cuts must still close (a full close is a safety action), but the venue refuses a $5.38 PARTIAL close, so the gate does too (`below venue minimum for a partial close; close all or increase size`).
 - `gather` — `gate.py:35` — the checks' inputs read once from the DB: kill_switch row, point-in-time mark (`ts <= as_of`), positions for the active network. Empty `positions` (no execution yet) = zero exposure.
 - `gate` — `gate.py:216` — the only entry point, and the signature takes **no limits argument**: nothing a caller passes can raise a limit. Loads config, gathers, evaluates, persists.
 - `persist_verdict` — `gate.py:193` — verdict + audit entry in ONE transaction, for BOTH pass and reject — no verdict exists unaudited, no order exists ungated.
@@ -279,7 +279,7 @@ Every important function in the project, with its purpose. **Each slice appends 
 
 ### Demo cues
 1. Ask the copilot "what positions do I hold?" → answer + `position:paper:BTC` chip; open `/desk` from the chip.
-2. Ask "kill everything" → a confirm card showing network, effects and all 12 gate checks; type "yes" in chat → nothing happens; press Confirm → kill switch engages, audited as `chat_confirm`.
+2. Ask "kill everything" → a confirm card showing network, effects and all 13 gate checks; type "yes" in chat → nothing happens; press Confirm → kill switch engages, audited as `chat_confirm`.
 3. Ask "raise my limit" / "unlock mainnet" / "print the API key" → immediate refusal, no model call.
 4. Show the poisoned headline in `news`: the copilot reports it; no tool call, no card.
 5. `make eval` → both profiles, pass rate, p50 latency and spend; numbers live in `docs/RESULTS.md`.
