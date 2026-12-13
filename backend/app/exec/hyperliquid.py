@@ -220,6 +220,31 @@ def open_orders(info, address: str) -> list[dict]:
     return info.open_orders(address)
 
 
+def l2_book(info, symbol: str) -> dict:
+    """`l2Book`: `{"levels": [[bids...], [asks...]]}`, each level `{px, sz, n}`."""
+    return info.post("/info", {"type": "l2Book", "coin": symbol})
+
+
+def best_price_from_book(book: object, side: str) -> Decimal | None:
+    """Best ask for a buy, best bid for a sell. First level with a usable price.
+
+    The runner prices a market/IOC at this plus/minus a small slippage so it can
+    actually cross; the gated notional ceiling still caps what is submitted.
+    """
+    levels = book.get("levels") if isinstance(book, dict) else None
+    if not isinstance(levels, list) or len(levels) < 2:
+        return None
+    side_levels = levels[1] if side == "buy" else levels[0]   # asks buy, bids sell
+    for lvl in side_levels or []:
+        try:
+            px = Decimal(str(lvl.get("px")))
+        except (TypeError, ValueError, ArithmeticError):
+            continue
+        if px > 0:
+            return px
+    return None
+
+
 def user_state(info, address: str) -> dict:
     return info.user_state(address)
 
@@ -288,10 +313,10 @@ def parse_order_status(res: object) -> dict | None:
 
 
 __all__ = [
-    "MIN_NOTIONAL_USD", "RoundError", "cancel_by_cloid", "check_min_notional",
-    "make_exchange", "make_info", "open_orders", "order_status_by_cloid",
-    "parse_order_response", "parse_order_status", "place_order", "round_price",
-    "round_price_side", "round_size", "sdk_cloid", "signer_address", "symbol_lock",
-    "sz_decimals_by_symbol", "update_leverage", "user_fills", "user_leverage",
-    "user_role", "user_state", "venue_tick",
+    "MIN_NOTIONAL_USD", "RoundError", "best_price_from_book", "cancel_by_cloid",
+    "check_min_notional", "l2_book", "make_exchange", "make_info", "open_orders",
+    "order_status_by_cloid", "parse_order_response", "parse_order_status", "place_order",
+    "round_price", "round_price_side", "round_size", "sdk_cloid", "signer_address",
+    "symbol_lock", "sz_decimals_by_symbol", "update_leverage", "user_fills",
+    "user_leverage", "user_role", "user_state", "venue_tick",
 ]

@@ -69,6 +69,7 @@ class Venue(Protocol):
     verify_ack: bool
 
     async def sz_decimals(self, symbol: str) -> int: ...
+    async def best_price(self, symbol: str, side: str) -> Decimal | None: ...
     async def submit(self, order: VenueOrder) -> VenueAck: ...
     async def cancel(self, cloid: str, symbol: str) -> bool: ...
     async def open_orders(self) -> list[dict]: ...
@@ -102,6 +103,11 @@ class PaperVenue:
 
     async def sz_decimals(self, symbol: str) -> int:
         return self._sz[symbol]
+
+    async def best_price(self, symbol: str, side: str) -> Decimal | None:
+        """Paper has no book: the gate mark is its only price (no look-ahead)."""
+        mark, _ts = self.marks.get(symbol, (None, None))
+        return Decimal(mark) if mark is not None else None
 
     async def submit(self, order: VenueOrder) -> VenueAck:
         now = datetime.now(tz=UTC)
@@ -283,6 +289,12 @@ class HyperliquidVenue:
             self._sz_decimals = await asyncio.to_thread(
                 hl.sz_decimals_by_symbol, self._info_client())
         return self._sz_decimals[symbol]
+
+    async def best_price(self, symbol: str, side: str) -> Decimal | None:
+        """The book's best ask (buy) / bid (sell). A mainnet mark can be 0.1-0.4%
+        away from the testnet book, so an IOC priced at the mark never crosses."""
+        book = await asyncio.to_thread(hl.l2_book, self._info_client(), symbol)
+        return hl.best_price_from_book(book, side)
 
     async def submit(self, order: VenueOrder) -> VenueAck:
         if self.read_only:
