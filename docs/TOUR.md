@@ -40,8 +40,11 @@ Every important function in the project, with its purpose. **Each slice appends 
 - `run_backfill` — `backfill.py:97` — orchestrates all symbols, prints per-channel inserted/total counts.
 - `main` — `backfill.py:118` — CLI: `python -m app.backfill --days 30 --symbols BTC,ETH,SOL`.
 
-### Gap & stale detection — `app/datahealth.py`
-- `refresh` — `datahealth.py:41` — per (venue, symbol, channel): computes the largest hourly gap and the age of the last row, writes `data_health`. Feeds `GET /api/data-health` and later the UI's stale markers.
+### Target-network marks — `app/market/network_marks.py`, `store.upsert_network_marks`
+- `snapshot` / `snapshot_safe` — `network_marks.py:44,74` — reads the network's **own** public `/info metaAndAssetCtxs` (no key) and upserts ONE latest row per `(network, symbol)`. Demo: `make testnet-data`, then show `network_marks` holding testnet's mark while `mark_prices` still holds mainnet's.
+- CLI — `network_marks.py:88` — `python -m app.market.network_marks --network testnet --symbols BTC,ETH,SOL` (what `make testnet-data` runs).
+
+### Gap & stale detection — `app/datahealth.py`- `refresh` — `datahealth.py:41` — per (venue, symbol, channel): computes the largest hourly gap and the age of the last row, writes `data_health`. Feeds `GET /api/data-health` and later the UI's stale markers.
 
 ### Point-in-time tools — `app/tools.py` *(this is the file C2's agents will call)*
 - `candles / funding / open_interest / mark_prices / orderbook / news` — `tools.py:19-86` — every function takes a **required kw-only `as_of`** and filters `ts <= as_of` (news: `published_at <= as_of`) server-side. No function can default to "now" and leak look-ahead data.
@@ -113,7 +116,8 @@ Every important function in the project, with its purpose. **Each slice appends 
 ### Deterministic gate — `app/risk/gate.py` *(zero LLM, zero network)*
 - `evaluate` — `gate.py:82` — all **13 checks**, each producing a `GateCheck` (name, ok, observed, limit, reason): kill switch, network lock, symbol allowlist, order notional (max; the $10 venue minimum binds everything that adds exposure AND a partial close — only an order that closes the WHOLE remaining position is exempt), per-symbol position cap, total exposure cap, leverage, daily loss, limit/mark price band, data freshness, mandatory stop on open, stop on the correct side of the market, reduce-only can't increase exposure. Any failure → `reject` with reasons.
 - `_close_size` / `_closes_position` — `gate.py` — the close test behind that exemption: reduce-only, side opposite the open position, and an implied size within one lot of `abs(position)`. Live: 0.0001 ETH (~$0.15) left by two 50% cuts must still close (a full close is a safety action), but the venue refuses a $5.38 PARTIAL close, so the gate does too (`below venue minimum for a partial close; close all or increase size`).
-- `gather` — `gate.py:35` — the checks' inputs read once from the DB: kill_switch row, point-in-time mark (`ts <= as_of`), positions for the active network. Empty `positions` (no execution yet) = zero exposure.
+- `gather` — `gate.py:35` — the checks' inputs read once from the DB: kill_switch row, point-in-time **target-network** mark (`ts <= as_of`; testnet reads `network_marks` with no mainnet fallback, paper/mainnet read `mark_prices`), positions for the active network. Empty `positions` (no execution yet) = zero exposure.
+- `stop_is_wrong_side` — `app/risk/stops.py` — the ONE comparator shared with the executor: a buy's stop strictly below the reference, a sell's strictly above; exactly at the reference is already wrong side. Demo: a stop equal to the mark is rejected.
 - `gate` — `gate.py:216` — the only entry point, and the signature takes **no limits argument**: nothing a caller passes can raise a limit. Loads config, gathers, evaluates, persists.
 - `persist_verdict` — `gate.py:193` — verdict + audit entry in ONE transaction, for BOTH pass and reject — no verdict exists unaudited, no order exists ungated.
 
@@ -174,6 +178,7 @@ Every important function in the project, with its purpose. **Each slice appends 
 - `_place_stop` — the protective stop is its own row (`order_role='stop'`, own cloid, `parent_order_id`) submitted as a reduce-only trigger order that rests on the venue.
 - `_position_terms` — the reduce-only size ceiling. A close is sized from the POSITION, never `floor(notional / price)`: if the intent covers the whole position at the position's own mark, the size is the position floored to the lot (`close_all`, so a flatten sends 0.0081 and not 0.0080); a partial cut is floored to the position. A close is also exempt from the gated-notional shrink, because its size is already capped at the position.
 - `execute_after_pass` — the auto-mode hook the pipeline calls after a pass; it re-checks the PM decision too.
+- `reanchor_stop` / `_flatten_unprotected` — a protective stop that would fire for the ACTUAL fill (wrong side of it, or outside the network's band) is re-anchored to the fill-side boundary using the intent's own stop distance (at least one tick), recorded as `stop_reanchored`, and placed. Re-checked on every sync (entry, each `ingest_order`, `ensure_stop`). If there is no reference price to measure from, the fill is flattened reduce-only instead of left naked. Demo: a testnet intent whose mainnet-derived stop sits above the testnet fill lands at `fill - intended distance`, not at the mark.
 - Latency is measured **from the gate's market-data timestamp** (`gate_verdicts.data_ts`) to the venue ack, stored in `latency_samples` (`GET /api/exec/latency` → p50/p95).
 
 ### Approvals (C4 changes) — `app/risk/approvals.py`
@@ -192,6 +197,9 @@ Every important function in the project, with its purpose. **Each slice appends 
 
 ### Infra — `backend/Dockerfile`
 - `python:3.12-slim`, `pip install .` (schema.sql ships as package data), `uvicorn app.api:app`. `docker build backend` succeeds; no secrets in the image.
+
+### Read-only account proof — `app/exec/account.py`
+- `read_account` — `account.py:29` — `python -m app.exec.account --network mainnet --address <public-address>` reads `accountValue` + positions through `Info` only: no key, no signing, and `make_exchange` is never called (a test patches it to raise). Demo: the mainnet profile connects and reads while it is locked — proving the read path without a mainnet key.
 
 ### Demo cues (what to show on camera for C4)
 1. Fake-provider run → `gate: pass` → approve the ticket → `python -m app.exec.runner --intent-id <id>` → print the `order_events` chain `intent→checked→submitted→filled` plus the resting stop child order.

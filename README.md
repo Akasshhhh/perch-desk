@@ -161,6 +161,24 @@ API_BASE_URL=http://localhost:8000 OPERATOR_PASSWORD=change-me APP_SECRET=change
 | Network | Desk → Operator controls (`paper` / `testnet` / `mainnet`); mainnet needs an unlock window |
 | Kill switch | Persistent bar on every page, or `make kill`; reason required and audited |
 
+**Before a testnet run**, snapshot the testnet network's own public mark prices — the
+gate's price band, stop side and freshness for a testnet order read the testnet mark, not
+the mainnet one:
+
+```bash
+make testnet-data      # python -m app.market.network_marks --network testnet
+```
+
+`run_one` also snapshots at run start, so a run never rejects merely because the CLI was
+not run; `make testnet-data` exists for manual/UI refresh (and the demo). Paper keeps
+reading live mainnet marks — it fills against them.
+
+A read-only mainnet account proof needs no key:
+
+```bash
+cd backend && python -m app.exec.account --network mainnet --address <public-address>
+```
+
 Venue credentials are separate and never loaded together:
 
 ```
@@ -273,11 +291,11 @@ alert notifier; chat confirm cards; mainnet lock.
 
 **Known limits, stated on purpose:**
 
-- The gate's price checks still use the mainnet mark for testnet orders; execution prices
-  from the venue book, but the gate should read the **target network's** mark. This is the
-  next execution fix.
-- Mainnet locks and refuses correctly; a mainnet **account read** is not proven because no
-  mainnet key is configured.
+- The gate's price checks read the mark of the **network the order targets** (testnet's own
+  `network_marks` snapshot, never a mainnet fallback), and a protective stop that would
+  fire for the actual fill is re-anchored before it rests instead of being left naked.
+- Mainnet locks and refuses correctly; a mainnet **account read** is proven read-only via
+  `python -m app.exec.account` (no key, no signer), but no mainnet key is configured.
 - Chat answers cite sources as a footer; **per-number** source links are the next step.
 - One shared operator credential; viewer/trader/admin roles are documented, not built.
 - Dependencies and Docker base images are not digest-pinned.
@@ -287,9 +305,9 @@ alert notifier; chat confirm cards; mainnet lock.
 
 **Next:**
 
-1. Target-network mark/book for the gate; live alert channel; lockfile.
+1. A live alert channel; lockfile/digest pinning.
 2. Per-number citations and a stricter grounding eval.
-3. Read-only mainnet account proof; roles/RBAC; deployment + tracing.
+3. Roles/RBAC; deployment + tracing.
 4. Stretch: second venue behind the interface, replay harness, MCP server.
 
 ---

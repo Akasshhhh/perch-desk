@@ -100,10 +100,41 @@ Market data is public mainnet data in every mode. Trading tables carry `network`
 | `open_interest` | `unique(venue, symbol, ts)` | `venue, symbol, ts, oi, ingested_at` |
 | `mark_prices` | `unique(venue, symbol, ts)` | `venue, symbol, ts, mark_price, oracle_price, ingested_at` |
 | `orderbook_snapshots` | `unique(venue, symbol, ts)` | `venue, symbol, ts, bids jsonb, asks jsonb, ingested_at` |
+| `network_marks` | `unique(network, symbol)` | `network, venue, symbol, ts, mark_price, oracle_price, ingested_at` |
 | `news_items` | `unique(source, external_id)` | `id, source, external_id, published_at, ingested_at, headline, body, url, symbols text[], raw jsonb` |
 | `data_health` | `unique(venue, symbol, channel)` | `venue, symbol, channel, last_ts, gap_seconds, stale, checked_at` |
 
 Backfill idempotency: `INSERT ... ON CONFLICT DO NOTHING`; watermark table `backfill_state(venue,symbol,channel,from_ts,to_ts,completed_at)`.
+
+**Target-network marks.** `mark_prices` is public MAINNET data in every mode, but the
+gate's price checks, the trader's levels and the executor's stop must use the mark of the
+NETWORK the order targets. `network_marks` is that mark: ONE latest row per
+`(network, symbol)` (`INSERT ... ON CONFLICT (network, symbol) DO UPDATE`, never a
+history table; existing market tables are untouched). It is written from the network's
+own public `/info metaAndAssetCtxs` (no key, no signing) by
+`python -m app.market.network_marks --network testnet|mainnet` / `make testnet-data`, and
+by `run_one` at run start for testnet/mainnet (with the run's `as_of`, clamped to now).
+The gate itself makes no network calls.
+
+* gate `gather`: `network == 'testnet'` reads `network_marks` and **never** falls back to
+  `mark_prices`; paper/mainnet read `mark_prices` (paper keeps the candle-close fallback
+  because it fills against live marks). `gate_verdicts.mark_price` / `data_ts` are the
+  target mark and **its own ts alone** — never `max()`ed with a fresh mainnet candle, so a
+  stale testnet mark cannot pass freshness behind one.
+* pipeline `gather_data(..., network)`: `target_mark` is the latest target-network mark at
+  `ts <= as_of`; for testnet/mainnet `latest_close` IS that mark (paper keeps the candle
+  close). Candles/funding/OI stay mainnet context, and the trader prompt says order
+  levels must be grounded on `target_mark`.
+* execution stop safety: before a protective stop rests, it must be on the correct side
+  of the **actual fill** (a buy's stop strictly below, a sell's strictly above — shared
+  comparator `app/risk/stops.stop_is_wrong_side`, so a stop exactly at the reference is
+  rejected by the gate too) and inside the network's `price_band_pct`. A stop that fails
+  is **re-anchored** to the fill-side boundary using the intent's own relative stop
+  distance (stop vs the gate mark it was grounded on, at least one tick) and placed, with
+  an `order_events`/`audit_log` `stop_reanchored` record. It is re-checked on every sync
+  (entry, every `ingest_order`, `ensure_stop`). If no reference price exists to measure
+  the distance from, the filled slice is flattened reduce-only (`stop_reanchor_flatten`)
+  rather than left naked.
 
 ### Runs / agents / C2
 
