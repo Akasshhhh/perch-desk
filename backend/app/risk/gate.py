@@ -32,7 +32,7 @@ LOT_SIZE = {"BTC": Decimal("0.00001"), "ETH": Decimal("0.0001"), "SOL": Decimal(
 CHECK_NAMES = (
     "kill_switch", "network_locked", "symbol_allowlist", "order_notional",
     "position_cap", "total_exposure", "leverage", "daily_loss", "price_band",
-    "data_freshness", "stop_on_open", "reduce_only_increase",
+    "data_freshness", "stop_on_open", "stop_side", "reduce_only_increase",
 )
 
 
@@ -143,7 +143,7 @@ def _closes_position(intent: OrderIntent, ctx: GateContext) -> bool:
 
 def evaluate(intent: OrderIntent, lim: RiskLimits, ctx: GateContext,
              now: datetime | None = None) -> GateVerdict:
-    """All 12 checks, every one producing a GateCheck row; any failure rejects."""
+    """All 13 checks, every one producing a GateCheck row; any failure rejects."""
     now = now or datetime.now(tz=UTC)
     c: list[GateCheck] = []
     n, lev = intent.notional_usd, intent.leverage
@@ -265,7 +265,30 @@ def evaluate(intent: OrderIntent, lim: RiskLimits, ctx: GateContext,
                         "stop_on_open: opening order has no stop loss; "
                         "require_stop_on_open is true"))
 
-    # 12. reduce-only cannot increase exposure
+    # 12. a protective stop must sit on the CORRECT side of the market. A "long"
+    # whose stop is above the entry (or above the limit) fires the instant it rests:
+    # the mainnet mark and the testnet book diverge, so a stop on the wrong side is
+    # an instant unintended exit. Reduce-only orders never carry a protective stop.
+    ref = ctx.mark
+    if intent.reduce_only or ref is None:
+        c.append(_check("stop_side", True,
+                        "reduce-only" if intent.reduce_only else "no mark price",
+                        "buy stop below / sell stop above"))
+    else:
+        buy = intent.side == "buy"
+        refs = [("mark", ref)] + ([("limit", intent.limit_price)]
+                                  if intent.limit_price is not None else [])
+        wrong = [f"{name} {px}" for name, px in refs
+                 if (intent.stop_loss >= px if buy else intent.stop_loss <= px)]
+        c.append(_check("stop_side", not wrong,
+                        f"stop {intent.stop_loss} vs {ref}",
+                        f"stop {'below' if buy else 'above'} the "
+                        f"{'mark and limit' if intent.limit_price is not None else 'mark'}",
+                        None if not wrong else
+                        "stop_side: stop is on the wrong side of the market "
+                        f"({', '.join(wrong)})"))
+
+    # 13. reduce-only cannot increase exposure
     if not intent.reduce_only:
         c.append(_check("reduce_only_increase", True, "not reduce-only", "cannot increase"))
     elif ctx.pos_size == 0:

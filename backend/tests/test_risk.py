@@ -19,6 +19,7 @@ from app.contracts import OrderIntent
 from app.market import store
 from app.risk import approvals, kill
 from app.risk import limits as limits_mod
+from app.risk.gate import CHECK_NAMES
 from app.risk.gate import gate as run_gate
 from app.risk.limits import load_limits
 
@@ -149,6 +150,34 @@ async def test_a_sub_ten_partial_close_rejects_at_the_venue_minimum(pool):
     big = await run_gate(pool, mk_intent(symbol="ETH", side="sell", reduce_only=True,
                                          notional_usd=Decimal("10.50")))
     assert big.verdict == "pass", big.reasons
+
+
+async def test_a_stop_on_the_wrong_side_of_the_market_rejects(pool):
+    """A long's stop above the mark fires the instant it rests — and the mainnet
+    mark / testnet book divergence makes that an unintended immediate exit."""
+    await seed_fresh(pool)                                    # mark 100
+    # buy with the stop above the mark
+    above = await run_gate(pool, mk_intent(stop_loss=Decimal("101")))
+    assert above.verdict == "reject"
+    assert reason_of(above, "stop_side") == (
+        "stop_side: stop is on the wrong side of the market (mark 100)")
+    # buy whose stop is below the mark but ABOVE the limit
+    limit = await run_gate(pool, mk_intent(
+        side="buy", order_type="limit", limit_price=Decimal("99"),
+        stop_loss=Decimal("99.5")))
+    assert limit.verdict == "reject"
+    assert "stop is on the wrong side of the market (limit 99)" in reason_of(
+        limit, "stop_side")
+    # sell with the stop below the mark (a short's stop must be above)
+    below = await run_gate(pool, mk_intent(side="sell", stop_loss=Decimal("99")))
+    assert below.verdict == "reject"
+    assert reason_of(below, "stop_side").startswith(
+        "stop_side: stop is on the wrong side of the market")
+    # correct sides pass: buy below, sell above
+    for side, stop in (("buy", Decimal("99")), ("sell", Decimal("101"))):
+        ok = await run_gate(pool, mk_intent(side=side, stop_loss=stop))
+        assert ok.verdict == "pass", (side, [r for r in ok.reasons])
+        assert next(c for c in ok.checks if c.name == "stop_side").ok is True
 
 
 async def test_a_reduce_only_close_above_the_max_is_still_refused(pool, monkeypatch):
@@ -430,7 +459,7 @@ async def test_fake_run_gates_intent_and_opens_pending_approval(pool):
     checks = json.loads((await pool.fetchrow(
         "SELECT checks FROM gate_verdicts WHERE intent_id=$1",
         outcome.intent_id))["checks"])
-    assert len(checks) == 12 and all(c["ok"] for c in checks)
+    assert len(checks) == len(CHECK_NAMES) and all(c["ok"] for c in checks)
     assert (await pool.fetchrow(
         "SELECT status FROM approvals WHERE intent_id=$1",
         outcome.intent_id))["status"] == "pending"

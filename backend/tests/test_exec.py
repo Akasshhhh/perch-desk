@@ -998,6 +998,11 @@ async def test_min_notional_is_checked_after_the_size_floor(pool):
     _run_id, intent = await seed_run(pool, notional="10", at=datetime.now(tz=UTC))
     await pool.execute("UPDATE mark_prices SET mark_price='3', oracle_price='3'")
     await pool.execute("UPDATE candles SET close='3', open='3', high='3', low='3'")
+    # the mark moved under the seeded stop (98); keep the stop on the right side so
+    # this test stays about the size floor
+    await pool.execute(
+        """UPDATE agent_outputs SET content = content || '{"stop_loss": "2"}'::jsonb
+            WHERE run_id=$1 AND stage='intent'""", intent.run_id)
     res = await execute_approved(pool, intent.intent_id)
     assert res.status == "refused" and "below venue minimum" in res.reason
     assert await pool.fetchval("SELECT count(*) FROM orders") == 0
@@ -2826,7 +2831,8 @@ async def test_market_ioc_is_priced_to_cross_a_book_away_from_the_mark(pool):
     assert sent.tif == "Ioc"
 
     # sell: best bid 1% below the mark -> the IOC must offer below the bid
-    _rid, sell = await seed_run(pool, side="sell", notional="500", price="100")
+    _rid, sell = await seed_run(pool, side="sell", notional="500", price="100",
+                                stop_loss=Decimal("102"))   # a short's stop is above
     venue2 = FakeVenue(book={"buy": Decimal("101"), "sell": Decimal("99")})
     res2 = await execute_approved(pool, sell.intent_id, venue=venue2)
     assert res2.state == "filled"
