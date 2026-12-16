@@ -745,13 +745,27 @@ async def _settle(pool: asyncpg.Pool, venue: Venue, intent: OrderIntent, order_i
                               reason=f"venue does not confirm the fill ack for cloid "
                                      f"{cloid} ({answered}); no fill written, no position "
                                      f"moved, row left {cur_state} for a retry/reconcile")
-        # A filled ack with no avg_price still fills: price it off the ack, else the
-        # price we sent. Dropping the fill would make the gate read flat exposure.
-        fill_px = Decimal(ack.avg_price) if ack.avg_price is not None else px
-        fill = {"network": network, "symbol": intent.symbol, "side": intent.side.value,
-                "price": fill_px, "size": Decimal(ack.filled_size),
-                "fee_usd": Decimal(ack.fee_usd or 0),
-                "venue_fill_id": ack.venue_fill_id or f"{cloid}:0"}
+        # A venue that now confirms the order may also have its per-fill detail
+        # available (the read side lagged). Use it when present — real fill ids and
+        # fees — and fall back to the ack aggregate only when it still has none.
+        late_rows = _fill_rows(await _venue_fills(venue, cloid), cloid, network,
+                               intent.symbol, intent.side.value)
+        if late_rows:
+            fill_rows = late_rows
+            venue_total = sum((f["size"] for f in fill_rows), Decimal(0))
+            if size > 0 and venue_total >= size:
+                to_state, state_reason = "filled", state_reason or "venue_fills_complete"
+            else:
+                to_state, state_reason = "partially_filled", state_reason
+        else:
+            # A filled ack with no avg_price still fills: price it off the ack, else the
+            # price we sent. Dropping the fill would make the gate read flat exposure.
+            fill_px = Decimal(ack.avg_price) if ack.avg_price is not None else px
+            fill = {"network": network, "symbol": intent.symbol,
+                    "side": intent.side.value, "price": fill_px,
+                    "size": Decimal(ack.filled_size),
+                    "fee_usd": Decimal(ack.fee_usd or 0),
+                    "venue_fill_id": ack.venue_fill_id or f"{cloid}:0"}
 
     latency_ms = None
     venue_rtt_ms = max(0, int((ack_ts - submit_ts).total_seconds() * 1000))

@@ -3494,3 +3494,40 @@ async def test_ack_verification_retries_briefly_on_indexing_lag(pool, monkeypatc
     assert Decimal(pos["size"]) == Decimal("5")
     assert await pool.fetchval(
         "SELECT count(*) FROM audit_log WHERE action='exec_unverified'") == 0
+
+
+async def test_ack_verification_uses_late_venue_fill_detail(pool, monkeypatch):
+    """When the venue confirms the order on retry and exposes its real fill detail,
+    record that fill id/price/fee instead of the ack aggregate fallback."""
+    monkeypatch.setattr(exec_runner, "ACK_VERIFY_DELAY_S", 0.01)
+
+    class LateFillVenue(FakeVenue):
+        def __init__(self, **kw):
+            super().__init__(verify_ack=True, **kw)
+            self.status_calls = 0
+            self.fill_calls = 0
+
+        async def order_status_by_cloid(self, cloid):
+            self.status_calls += 1
+            if self.status_calls == 1:
+                return None
+            return {"status": "order", "order": {
+                "order": {"coin": "BTC", "oid": 9001, "cloid": cloid},
+                "status": "filled", "statusTimestamp": 1}}
+
+        async def fills_by_cloid(self, cloid):
+            self.fill_calls += 1
+            if self.fill_calls == 1:
+                return []
+            return [{"tid": "late-1", "px": "101", "sz": "5", "fee": "0.42"}]
+
+    _run_id, intent = await seed_run(pool, notional="500")
+    res = await execute_approved(pool, intent.intent_id, venue=LateFillVenue())
+    assert res.status == "executed" and res.state == "filled"
+    fill = await pool.fetchrow(
+        "SELECT venue_fill_id, price, size, fee_usd FROM fills WHERE order_id=$1",
+        res.order_id)
+    assert fill["venue_fill_id"] == "late-1"
+    assert Decimal(fill["price"]) == Decimal("101")
+    assert Decimal(fill["size"]) == Decimal("5")
+    assert Decimal(fill["fee_usd"]) == Decimal("0.42")
