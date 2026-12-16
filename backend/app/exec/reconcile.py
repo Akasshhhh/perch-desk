@@ -21,7 +21,7 @@ CLI: python -m app.exec.reconcile --network testnet
 import argparse
 import asyncio
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
@@ -78,14 +78,41 @@ async def _venue_positions(venue: Venue) -> dict[str, dict]:
     return out
 
 
-async def _venue_fills_by_key(venue: Venue) -> dict[str, Decimal] | None:
-    """Venue fills summed per oid (falling back to cloid). None when the venue has
-    no fills feed to ask (a test double, or a venue that cannot report them)."""
+def _fill_time(f: dict) -> datetime | None:
+    """Venue fill timestamp -> aware datetime (ms epoch or ISO string), if present."""
+    raw = f.get("time", f.get("ts"))
+    if raw is None:
+        return None
+    try:
+        if isinstance(raw, datetime):
+            return raw if raw.tzinfo else raw.replace(tzinfo=UTC)
+        if isinstance(raw, (int, float)) or (
+                isinstance(raw, str) and raw.replace(".", "", 1).isdigit()):
+            num = float(raw)
+            if num > 1e12:
+                num /= 1000.0
+            return datetime.fromtimestamp(num, tz=UTC)
+        if isinstance(raw, str):
+            return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except (TypeError, ValueError, OSError, OverflowError):
+        return None
+    return None
+
+
+async def _venue_fills_by_key(venue: Venue, *,
+                              since: datetime | None = None) -> dict[str, Decimal] | None:
+    """Venue fills summed per oid/cloid, bounded to `since` when the fill has a
+    timestamp (a test double that omits time is always included). None when the
+    venue has no fills feed to ask."""
     fn = getattr(venue, "fills", None)
     if fn is None:
         return None
     out: dict[str, Decimal] = {}
     for f in await fn() or []:
+        if since is not None:
+            ts = _fill_time(f)
+            if ts is not None and ts < since:
+                continue
         key = str(f.get("oid") or f.get("cloid") or "")
         sz = _dec(f.get("sz") or f.get("size"))
         if key and sz is not None and sz > 0:
@@ -94,15 +121,16 @@ async def _venue_fills_by_key(venue: Venue) -> dict[str, Decimal] | None:
 
 
 async def _fill_diffs(pool: asyncpg.Pool, network: str,
-                      venue: dict[str, Decimal]) -> list[dict]:
+                      venue: dict[str, Decimal], *,
+                      since: datetime | None = None) -> list[dict]:
     """Local `filled_size` vs the venue's own fills, per order. Report only.
 
     The third ledger: orders and positions can agree while a locally fabricated ack
     aggregate still claims size the venue never traded (live: a 0.00001 BTC fill the
     venue had no record of), or while a row expired locally after a read the venue
     never agreed with (live: an agent address in ACCOUNT_ADDRESS). Both directions
-    are reported. Bounded to fills seen in the venue's recent window — `user_fills`
-    is a window, so an order older than it is not evidence of a mismatch.
+    are reported. Bounded on BOTH sides to the same recent window — `user_fills` is
+    a window, so an old fill is not evidence of a mismatch against today's rows.
 
     Orders that filled locally AND orders that reached the venue are compared: a row
     with `filled_size` 0 is a real divergence when the venue traded it, and only the
@@ -111,7 +139,7 @@ async def _fill_diffs(pool: asyncpg.Pool, network: str,
     local = await pool.fetch(
         """SELECT cloid, venue_oid, symbol, filled_size FROM orders
             WHERE network=$1 AND (filled_size > 0 OR venue_oid IS NOT NULL)
-              AND updated_at > now() - interval '24 hours'""", network)
+              AND updated_at > $2""", network, since or datetime.min.replace(tzinfo=UTC))
     out: list[dict] = []
     matched: set[str] = set()
     for r in local:
@@ -230,10 +258,13 @@ async def reconcile(pool: asyncpg.Pool, network: str,
             diffs["unprotected"] = await _unprotected(
                 pool, network, await venue_open_keys(venue), local_pos)
         # Fills are the third ledger: a fabricated ack aggregate can survive in
-        # `filled_size` after orders and positions agree.
-        venue_fills = await _venue_fills_by_key(venue)
+        # `filled_size` after orders and positions agree. Both sides use the same
+        # 24h window (user_fills is a recent-fills window, not full history).
+        fill_cutoff = datetime.now(tz=UTC) - timedelta(hours=24)
+        venue_fills = await _venue_fills_by_key(venue, since=fill_cutoff)
         if venue_fills is not None:
-            diffs["fill_mismatch"] = await _fill_diffs(pool, network, venue_fills)
+            diffs["fill_mismatch"] = await _fill_diffs(pool, network, venue_fills,
+                                                       since=fill_cutoff)
         await venue.aclose()
 
     finished = datetime.now(tz=UTC)

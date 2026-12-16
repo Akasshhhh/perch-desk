@@ -233,8 +233,19 @@ async def execute_approved(pool: asyncpg.Pool, intent_id: UUID, *,
             venue = build_venue(network, marks=marks, read_only=read_only)
         except VenueError as e:
             return await _stop(reason=f"venue_unavailable: {e}")
+        except Exception as e:  # noqa: BLE001 — DNS/transport failure building the client
+            log.exception("venue setup failed for %s", network)
+            return await _stop(reason=f"venue_unavailable: {type(e).__name__}: {e}")
 
-    sz_dec = await venue.sz_decimals(intent.symbol)
+    try:
+        sz_dec = await venue.sz_decimals(intent.symbol)
+    except Exception as e:  # noqa: BLE001 — venue read before any order row exists
+        log.exception("venue meta read failed for %s", intent.symbol)
+        try:
+            await venue.aclose()
+        except Exception:  # noqa: BLE001 — best-effort close on a failed setup
+            pass
+        return await _stop(reason=f"venue_unavailable: {type(e).__name__}: {e}")
     size = _rs(intent.notional_usd / ref, sz_dec)
     # A close sizes from the POSITION and the FRACTION of it the intent asks for,
     # never from a cents-rounded notional at a drifted mark: the live dust was

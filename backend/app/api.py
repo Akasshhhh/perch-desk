@@ -199,6 +199,14 @@ async def decide_approval(intent_id: UUID, body: ApprovalDecideBody,
         out["execution"] = {"status": "refused", "reason": e.reason}
     except Exception as e:  # noqa: BLE001 — approval landed; report execution failure
         log.exception("auto-execute after approval failed for intent %s", intent_id)
+        try:
+            has_order = await pool.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM orders WHERE intent_id=$1)", intent_id)
+            if not has_order:
+                await approvals.release(pool, intent_id,
+                                        reason=f"auto_execute_error: {type(e).__name__}")
+        except Exception:  # noqa: BLE001 — never mask the approval result
+            log.exception("could not release the claim after auto-execute error")
         out["execution"] = {"status": "error", "reason": f"{type(e).__name__}: {e}"}
     return out
 

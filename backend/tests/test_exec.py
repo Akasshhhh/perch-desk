@@ -2770,6 +2770,24 @@ async def test_reconcile_reports_a_fill_mismatch_and_never_overwrites(pool):
         "SELECT filled_size FROM orders WHERE network='testnet'")) == 5
 
 
+async def test_reconcile_bounds_fill_window_on_both_sides(pool):
+    """Old venue fills outside the 24h window must not look like mismatches against
+    today's empty local window; a recent unmatched venue fill still does."""
+    old_ms = int((datetime.now(tz=UTC) - timedelta(days=3)).timestamp() * 1000)
+    recent_ms = int((datetime.now(tz=UTC) - timedelta(minutes=5)).timestamp() * 1000)
+    old = FakeVenue(user_fills=[{"oid": "7001", "sz": "1", "px": "100", "tid": "old",
+                                 "time": old_ms}])
+    out = await rec.reconcile(pool, "testnet", venue=old)
+    assert out["diffs"]["fill_mismatch"] == []
+
+    recent = FakeVenue(user_fills=[{"oid": "7002", "sz": "1", "px": "100", "tid": "new",
+                                    "time": recent_ms}])
+    out2 = await rec.reconcile(pool, "testnet", venue=recent)
+    assert len(out2["diffs"]["fill_mismatch"]) == 1
+    assert out2["diffs"]["fill_mismatch"][0]["oid"] == "7002"
+    assert out2["diffs"]["fill_mismatch"][0]["venue_size"] == "1"
+
+
 # --- S10: the audit entry commits with the state it describes -----------------
 
 
@@ -3344,6 +3362,86 @@ async def test_approve_auto_execute_refused_while_mainnet_is_locked(pool, monkey
     assert await pool.fetchval("SELECT count(*) FROM orders") == 0
     assert await pool.fetchval(
         "SELECT claimed_at FROM approvals WHERE intent_id=$1", intent.intent_id) is None
+
+
+async def test_approve_auto_execute_venue_setup_error_releases_claim(pool, monkeypatch):
+    """A DNS/transport failure building the venue client is a pre-submit refusal:
+    the claim is released (audited), the approval stays recorded, no order exists."""
+    monkeypatch.setattr(settings, "operator_password", "secret")
+    monkeypatch.setattr(settings, "network", "paper")
+    monkeypatch.setattr(settings, "auto_execute_on_approve", True)
+    _run_id, intent = await seed_run(pool, notional="500", approved=False)
+
+    def boom(*_a, **_k):
+        raise ConnectionError("no dns for venue")
+
+    monkeypatch.setattr(exec_runner, "build_venue", boom)
+    async with await _api_client(pool) as c:
+        r = await c.post(f"/api/approvals/{intent.intent_id}/decide",
+                         json={"action": "approve"},
+                         headers={"x-operator-password": "secret"})
+    assert r.status_code == 200, r.text
+    ex = r.json()["execution"]
+    assert ex["status"] == "refused"
+    assert "venue_unavailable" in ex["reason"] and "no dns for venue" in ex["reason"]
+    assert await pool.fetchval("SELECT count(*) FROM orders") == 0
+    ticket = await pool.fetchrow(
+        "SELECT status, claimed_at FROM approvals WHERE intent_id=$1", intent.intent_id)
+    assert ticket["status"] == "approved" and ticket["claimed_at"] is None
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='approval_claim_released'") == 1
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='exec_refused'") == 1
+
+
+async def test_approve_auto_execute_sz_decimals_error_releases_claim(pool, monkeypatch):
+    """A venue read failure after the claim is also a clean pre-submit refusal."""
+    class BrokenMeta:
+        async def sz_decimals(self, symbol):
+            raise ConnectionError("meta unreachable")
+
+        async def aclose(self):
+            return None
+
+    _run_id, intent = await seed_run(pool, notional="500", approved=True)
+    res = await execute_approved(pool, intent.intent_id, venue=BrokenMeta())
+    assert res.status == "refused"
+    assert "venue_unavailable" in res.reason and "meta unreachable" in res.reason
+    assert await pool.fetchval("SELECT count(*) FROM orders") == 0
+    ticket = await pool.fetchrow(
+        "SELECT status, claimed_at FROM approvals WHERE intent_id=$1", intent.intent_id)
+    assert ticket["status"] == "approved" and ticket["claimed_at"] is None
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='approval_claim_released'") == 1
+
+
+async def test_approve_auto_execute_unexpected_error_releases_claim(pool, monkeypatch):
+    """The API safety net: an unexpected post-claim exception with no order row
+    must not strand the ticket's claim."""
+    monkeypatch.setattr(settings, "operator_password", "secret")
+    monkeypatch.setattr(settings, "network", "paper")
+    monkeypatch.setattr(settings, "auto_execute_on_approve", True)
+    _run_id, intent = await seed_run(pool, notional="500", approved=False)
+
+    async def crash(pool_, intent_id):
+        row = await pool_.fetchrow("SELECT run_id FROM approvals WHERE intent_id=$1", intent_id)
+        await approvals.claim(pool_, intent_id, row["run_id"], mode=GateMode.APPROVAL)
+        raise RuntimeError("boom after claim")
+
+    monkeypatch.setattr(exec_runner, "execute_approved", crash)
+    async with await _api_client(pool) as c:
+        r = await c.post(f"/api/approvals/{intent.intent_id}/decide",
+                         json={"action": "approve"},
+                         headers={"x-operator-password": "secret"})
+    assert r.status_code == 200, r.text
+    ex = r.json()["execution"]
+    assert ex["status"] == "error" and "boom after claim" in ex["reason"]
+    assert await pool.fetchval("SELECT count(*) FROM orders") == 0
+    ticket = await pool.fetchrow(
+        "SELECT status, claimed_at FROM approvals WHERE intent_id=$1", intent.intent_id)
+    assert ticket["status"] == "approved" and ticket["claimed_at"] is None
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='approval_claim_released'") == 1
 
 
 async def test_reject_and_edit_never_auto_execute(pool, monkeypatch):
