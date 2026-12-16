@@ -1,5 +1,7 @@
 # Perch
 
+[![CI](https://github.com/Akasshhhh/perch-desk/actions/workflows/ci.yml/badge.svg)](https://github.com/Akasshhhh/perch-desk/actions/workflows/ci.yml)
+
 **A risk-gated, multi-agent perpetual futures desk.**
 
 Agents argue. Code decides. An operator approves. The venue reconciles.
@@ -93,8 +95,8 @@ carries its network, client order id, gate verdict, and a persisted state histor
 
 | Signal | Result |
 | --- | --- |
-| Backend tests | **288 passed** |
-| Frontend tests | **36 passed** |
+| Backend tests | **302 passed** |
+| Frontend tests | **40 passed** |
 | Chat evals — free `qwen2.5:7b` | **25/25**, p50 ~15.8 s, **$0** |
 | Chat evals — paid `deepseek-v4.1-flash-1017` | **25/25**, p50 ~3.0 s, **$0.0028/run** |
 | Live testnet round trip | entry, venue stop, partial close, kill, reconcile, flatten — **flat** |
@@ -295,25 +297,41 @@ proved the gate now prices on the **testnet** mark and the stop rests below the 
 
 No mainnet order was placed. Full log and corrections: [docs/TEST-REPORT-2026-12-12.md](docs/TEST-REPORT-2026-12-12.md).
 
+**Demo-recording take (2026-12-16, in the video):** paid BTC run on testnet, market
+sell `$350` notional with a `43430` stop. Approve auto-executed on the venue: entry
+filled `0.00816 BTC @ 42720.376` (oid `67274829101`; venue tids `14450775031283`,
+`1046472189451083`, `489129785331809`, `839270491603105`, `26194830866436`,
+`1017080485645757`), protective reduce-only stop oid `67274830956`; kill switch
+cancelled the stop; chat confirm cards drove the 50% cut (close oid `67274903636`,
+tid `208862233486657`, `0.00408 @ 42843`) and close-all (oid `67274922183`, tids
+`113136089946769`, `458412911414802`, `2521480857330`, `0.00408 @ 42839.588`);
+testnet account ended flat at `398.052596 USDC`, positions `[]`, open orders `0`.
+The video's reconcile overlay is real: it lists six venue-only fills from earlier
+discarded takes (the demo DB was reset between takes) rather than hiding them; this
+take's orders, positions and fills matched the venue.
+
 ---
 
 ## Deliverables checklist
 
 | Assignment deliverable | Status |
 | --- | --- |
-| Repo started empty, real commit history | ✅ 180 commits, conventional prefixes, no squashes |
+| Repo started empty, real commit history | ✅ 180+ commits, conventional prefixes, no squashes |
 | `README.md` setup <10 min, `.env.example`, model/network switching, paper/tests/evals | ✅ this file |
 | `DECISIONS.md` (architecture, departures, trade-offs, chop score, cuts, mainnet checklist) | ✅ [DECISIONS.md](DECISIONS.md) |
-| Demo video 5–8 min | ⏳ **pending** — see the last section |
+| Demo video 5–8 min | ✅ [docs/demo.mp4](docs/demo.mp4) — 5:25, synthetic narration + burned-in captions |
 | Results: eval pass rate, run latency, cost/run, order p50/p95, total spend | ✅ [docs/RESULTS.md](docs/RESULTS.md) |
-| Testnet evidence: public address + order ids | ✅ public master address + ids below; video ids will be added after recording |
+| Testnet evidence: public address + order ids | ✅ public master address + take ids above |
 | Stretch goals | none — deliberately zero until the six core areas were done |
 
 ## Status and roadmap
 
-**Shipped:** all six capability areas above; live testnet round trip and stress matrices; target-network marks and fill-side stop re-anchoring;
-287 backend + 36 frontend tests; 25-case free/paid evals; Docker Compose; structured logs;
-alert notifier; chat confirm cards; mainnet lock.
+**Shipped:** all six capability areas above; auto-execute on operator approve
+(`AUTO_EXECUTE_ON_APPROVE`, still re-gated/claimed/lock-checked); live testnet round trips
+and the recorded testnet fill / venue stop / kill / chat cut / close-all; target-network
+marks and fill-side stop re-anchoring; **302 backend + 40 frontend tests**; 25-case
+free/paid evals; Docker Compose; structured logs; alert notifier; chat confirm cards;
+mainnet lock.
 
 **Known limits, stated on purpose:**
 
@@ -357,8 +375,27 @@ without an independent security review, key management, and the roadmap above.
 
 ## Demo video
 
-**Status: pending.** The 5–8 minute recording will be added here (and the testnet ids
-will be replaced with the ids from that run). Planned beats: testnet analysis → fill,
-one approval, one gate rejection, kill switch, chat read + confirm card, restart
-reconcile, free/paid switch, mainnet lock. The production script is kept locally until
-recording.
+**[Play the 5:25 demo → docs/demo.mp4](docs/demo.mp4)**
+
+Recorded on **2026-12-16** from the real app on testnet (1280×720, Playwright Chromium
+capture), with synthetic narration (OpenRouter `openai/gpt-audio-mini`) and burned-in
+captions. No mainnet order was placed; the browser only drives the app, which signs
+server-side with the agent key.
+
+| Time | Beat |
+| --- | --- |
+| 0:00 | Title: agents argue, code decides — 13-check deterministic gate, approval, venue, reconcile |
+| 0:22 | Operator login + persistent bar: testnet, paid profile, kill switch armed, mainnet locked |
+| 0:45 | Edit a passed ETH ticket to `999999`: gate re-runs, `order_notional`/caps FAIL, no new ticket |
+| 1:10 | Approve a paid BTC run: auto-execute **fills** on testnet + places the venue-resident reduce-only stop |
+| 1:38 | Desk: short position, resting stop, venue fill id, fresh 15-channel data health |
+| 1:56 | Kill switch engages → venue cancel pass cancels the stop; re-arm |
+| 2:18 | Copilot read with tool/source chips; cut confirm card; typed “yes” does nothing; Confirm opens a pending ticket |
+| 2:53 | Approve cut ticket → real testnet 50% reduce-only fill; Confirm close-all → remainder filled; account flat |
+| 3:36 | `docker compose restart api` + three-ledger reconcile overlay (orders, positions, fills) |
+| 4:04 | History + measured results: 25/25 evals free and paid; controlled latency p50 7.8 s / p95 9.2 s |
+| 4:35 | Mainnet lock holds: switching to mainnet refused with no operator unlock window |
+| 5:00 | Close: research software, testnet/paper only, bugs logged with regression tests |
+
+The take used `NETWORK=testnet`, `MODEL_PROFILE=paid`, `AUTO_EXECUTE_ON_APPROVE=true`;
+the recording script lives outside the repo (local scratch only).
