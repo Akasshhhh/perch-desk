@@ -41,6 +41,18 @@ export function price(v: string | number | null | undefined): string {
   });
 }
 
+/** Price/trigger cell for an order: only a stop row shows its trigger; an entry
+ * limit shows its limit price, not the intent's stop stored on the row. */
+export function orderLevel(o: {
+  order_role: string;
+  stop_price: string | null;
+  price: string | null;
+}): string {
+  return o.order_role === "stop" && o.stop_price
+    ? `trigger ${price(o.stop_price)}`
+    : price(o.price);
+}
+
 export function usdc(v: string | number | null | undefined): string {
   if (v === null || v === undefined || v === "") return "—";
   const n = Number(v);

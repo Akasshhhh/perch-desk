@@ -4,7 +4,7 @@ import type { AppState, Approval, Desk } from "@/lib/contracts";
 import { Empty, ErrorNote, PnL, SidePill, StatusBadge, Stale, Timestamp } from "@/components/bits";
 import { OperatorControls } from "@/components/OperatorControls";
 import { DataHealthLive } from "@/components/DataHealth";
-import { money, price, qty, usdc } from "@/lib/format";
+import { money, orderLevel, price, qty, usdc } from "@/lib/format";
 
 export const dynamic = "force-dynamic";
 
@@ -147,9 +147,7 @@ function DeskBody({ desk }: { desk: Desk }) {
                   <td>{o.order_role}</td>
                   <td>{o.order_type}</td>
                   <td className="num">{qty(o.size)}</td>
-                  <td className="num">
-                    {o.stop_price ? `trigger ${price(o.stop_price)}` : price(o.price)}
-                  </td>
+                  <td className="num">{orderLevel(o)}</td>
                   <td className="num">{o.filled_size ? qty(o.filled_size) : "—"}</td>
                   <td>
                     <StatusBadge status={o.state} />

@@ -1,5 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import { PnL, SidePill, StatusBadge } from "@/components/bits";
+import { orderLevel } from "@/lib/format";
 
 // The accessibility rule: side and PnL must be readable without colour.
 describe("non-colour side and PnL", () => {
@@ -37,5 +38,14 @@ describe("non-colour side and PnL", () => {
   it("shows the raw status word, not only a colour class", () => {
     render(<StatusBadge status="partially_filled" />);
     expect(screen.getByText("partially filled")).toBeInTheDocument();
+  });
+});
+
+describe("order price column", () => {
+  it("shows a resting entry's limit price, not the intent stop", () => {
+    expect(orderLevel({ order_role: "entry", stop_price: "44050", price: "43450" })).toBe("43,450.0");
+  });
+  it("shows a stop row as its trigger", () => {
+    expect(orderLevel({ order_role: "stop", stop_price: "44050", price: "43450" })).toBe("trigger 44,050.0");
   });
 });
