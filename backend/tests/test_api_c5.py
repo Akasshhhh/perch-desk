@@ -279,3 +279,25 @@ async def test_desk_and_positions_omit_flat_zero_size_rows(pool, monkeypatch):
     assert [p["symbol"] for p in desk["positions"]] == ["ETH"]
     rows = pos["positions"] if isinstance(pos, dict) else pos
     assert [p["symbol"] for p in rows] == ["ETH"]
+
+
+async def test_desk_equity_prefers_account_value_over_withdrawable(monkeypatch):
+    """With a position open the venue's withdrawable drops by margin used; desk
+    equity must show accountValue from margin_summary, not withdrawable."""
+    from app.exec import venue as venue_mod
+
+    class FakeVenue:
+        async def account(self):
+            return {"network": "testnet", "address": "0xabc",
+                    "margin_summary": {"accountValue": "398.05",
+                                       "totalMarginUsed": "116.0"},
+                    "withdrawable": "282.05"}
+
+        async def aclose(self):
+            return None
+
+    from app import api_c5
+
+    monkeypatch.setattr(venue_mod, "build_venue", lambda *a, **k: FakeVenue())
+    out = await api_c5._equity("testnet")
+    assert out["value"] == "398.05" and out["source"] == "venue"

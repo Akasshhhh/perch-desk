@@ -317,8 +317,10 @@ async def _equity(network: str) -> dict:
         venue = build_venue(network, read_only=True)
         acct = await venue.account()
         await venue.aclose()
-        value = acct.get("accountValue") or acct.get("account_value") \
-            or acct.get("withdrawable")
+        summary = acct.get("margin_summary") or acct.get("marginSummary") or {}
+        value = (summary.get("accountValue") or summary.get("account_value")
+                 or acct.get("accountValue") or acct.get("account_value")
+                 or acct.get("withdrawable"))
         return {"value": str(value) if value is not None else None,
                 "source": "venue", "note": None}
     except Exception as e:  # noqa: BLE001 — a venue hiccup must not 500 the desk
