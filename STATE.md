@@ -5,12 +5,12 @@
 
 ## Current Focus
 
-**Submission-ready + demo video recorded** (302 backend / 40 frontend tests). `AUTO_EXECUTE_ON_APPROVE=true` (default) runs `execute_approved` inline on operator approve; live testnet recording take placed a real BTC market order, venue reduce-only stop, kill cancel, chat confirm-card 50% cut and close-all, flat at `398.052596 USDC`, and showed the mainnet lock refusing. Video: `docs/demo.mp4` (5:25, synthetic narration + burned-in captions). Next: push `master` + `v0.1.1` and observe CI green.
+**Submission complete** (302 backend / 40 frontend tests; CI green on `72e41e2`). `master` + `v0.1.1` pushed with `docs/demo.mp4` (5:25, synthetic narration + burned-in captions), README badge/video section/final testnet ids, and all auto-execute fixes. Next: optional re-record if the desk-equity frame matters (code fixed in `ae772a0`), or per-number citations / live alert channel.
 
 ## Next Command
 
 ```
-git push origin master --tags && gh run list --limit 3
+open docs/demo.mp4
 ```
 
 ## Done
@@ -177,7 +177,7 @@ git push origin master --tags && gh run list --limit 3
 53. Supply chain: Python/Node deps use `>=` ranges and Docker base tags are not digest-pinned; lockfile/digests are post-demo work.
 54. Compose keeps documented `change-me` demo defaults (localhost binds only); replace before port 3000 leaves the machine.
 55. Local DNS resolver failed during the target-mark dry run (public DNS worked; the venue was reachable by IP). The position was closed with an audited reduce-only IOC after recovery. Use a stable network for the video; the app behavior was correct.
-56. 19 local commits (target marks, risk sizing, order role, CI branch, docs) are **not pushed** yet; CI cannot be observed green until they are.
+56. All pre-video commits are pushed to `master`; CI run `49871659600` is green on `72e41e2`. Older note about 19 unpushed commits is resolved.
 57. C1 OI history is not backfilled (venue exposes none), so the chop OI term stays 0 until the live feed accumulates; funding/range/flips still drive the score.
 58. Demo video was recorded before the desk-equity fix (`ae772a0`): the desk frame behind chat at ~2:45 shows withdrawable `$282.71` instead of `margin_summary.accountValue` (~`$398`). Code now reports account value; re-record if that frame matters.
 59. Local recording setup (`docker-compose.override.yml`: Docker DNS upstreams + clean `desk_demo` DB, plus `docker cp` overlay because Docker builds hung) is untracked/removed before the final commit; the live feed process was not left running in the API container.
