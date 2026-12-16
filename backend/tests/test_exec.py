@@ -3462,3 +3462,35 @@ async def test_reject_and_edit_never_auto_execute(pool, monkeypatch):
     assert "execution" not in r1.json() and "execution" not in r2.json()
     assert r2.json()["new_ticket"] is True
     assert await pool.fetchval("SELECT count(*) FROM orders") == 0
+
+
+async def test_ack_verification_retries_briefly_on_indexing_lag(pool, monkeypatch):
+    """Live: an IOC ack was filled, but `/info orderStatus` returned unknown on the
+    first read and known `filled` a moment later. A bounded retry records the fill
+    instead of deferring — and never resubmits."""
+    monkeypatch.setattr(exec_runner, "ACK_VERIFY_DELAY_S", 0.01)
+
+    class LaggingVenue(FakeVenue):
+        def __init__(self, **kw):
+            super().__init__(verify_ack=True, **kw)
+            self.status_calls = 0
+
+        async def order_status_by_cloid(self, cloid):
+            self.status_calls += 1
+            if self.status_calls == 1:
+                return None
+            return {"status": "order", "order": {
+                "order": {"coin": "BTC", "oid": 9001, "cloid": cloid},
+                "status": "filled", "statusTimestamp": 1}}
+
+    venue = LaggingVenue()
+    _run_id, intent = await seed_run(pool, notional="500")
+    res = await execute_approved(pool, intent.intent_id, venue=venue)
+    assert res.status == "executed" and res.state == "filled"
+    assert venue.status_calls == 2
+    assert len([o for o in venue.submits if o.trigger_price is None]) == 1
+    pos = await pool.fetchrow(
+        "SELECT size FROM positions WHERE network=$1 AND symbol='BTC'", NET)
+    assert Decimal(pos["size"]) == Decimal("5")
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='exec_unverified'") == 0

@@ -30,6 +30,7 @@ A timeout is never a resubmit: the order is looked up by cloid AND its fills fir
 (B5), and only a venue that ANSWERS "no such order, no fills" lets the row expire —
 a lookup that could not be made leaves the row live so the retry reuses its cloid.
 """
+import asyncio
 import json
 import logging
 from dataclasses import dataclass, field
@@ -640,6 +641,13 @@ async def ingest_order(pool: asyncpg.Pool, order_id: UUID, *, venue: Venue,
     return result
 
 
+# A fill ack is verified against `/info` before it is written. The venue's read
+# models can trail the write path by a few hundred ms, so an immediate "unknown"
+# gets a short bounded retry before the executor defers — no resubmit, ever.
+ACK_VERIFY_RETRIES = 4
+ACK_VERIFY_DELAY_S = 0.4
+
+
 async def _ack_unverified(venue: Venue, cloid: str) -> dict | None:
     """The venue's answer when it does not know the order a fill ack claims.
 
@@ -648,20 +656,29 @@ async def _ack_unverified(venue: Venue, cloid: str) -> dict | None:
     this runs, so an absent/unknown `orderStatus` is the contradiction — the venue
     has neither the order nor a fill for it, and the ack's size never existed.
 
+    The read side can lag the write (live: an IOC `/info` lookup returned unknown
+    immediately after the ack, then `filled` a moment later), so a bounded retry
+    absorbs indexing lag. It never retries the SUBMIT — only the verification read.
     Returns None when the venue knows the order (the ack aggregate may then stand in
     as the record, as before), else a dict describing what the venue answered.
     """
     if not venue.verify_ack:
         return None
-    try:
-        status = await venue.order_status_by_cloid(cloid)
-    except Exception as e:  # noqa: BLE001 — "couldn't ask" is not "it never filled"
-        log.exception("ack verification failed for %s", cloid)
-        return {"order_status_error": type(e).__name__}
-    order = parse_order_status(status)
-    if order is not None and order["oid"] is not None:
-        return None       # the order exists: the ack aggregate stands in below
-    return {"order_status": status}
+    answer: dict | None = None
+    for attempt in range(ACK_VERIFY_RETRIES):
+        try:
+            status = await venue.order_status_by_cloid(cloid)
+        except Exception as e:  # noqa: BLE001 — "couldn't ask" is not "it never filled"
+            log.exception("ack verification failed for %s", cloid)
+            answer = {"order_status_error": type(e).__name__}
+        else:
+            order = parse_order_status(status)
+            if order is not None and order["oid"] is not None:
+                return None       # the order exists: the ack aggregate stands in below
+            answer = {"order_status": status}
+        if attempt + 1 < ACK_VERIFY_RETRIES:
+            await asyncio.sleep(ACK_VERIFY_DELAY_S)
+    return answer
 
 
 async def _settle(pool: asyncpg.Pool, venue: Venue, intent: OrderIntent, order_id: UUID,
