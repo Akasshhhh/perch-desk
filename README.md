@@ -166,6 +166,7 @@ API_BASE_URL=http://localhost:8000 OPERATOR_PASSWORD=change-me APP_SECRET=change
 | Model profile | Runs page (`free` / `paid`), or `MODEL_PROFILE`; per-role overrides in `config/models.yaml` |
 | Network | Desk → Operator controls (`paper` / `testnet` / `mainnet`); mainnet needs an unlock window |
 | Kill switch | Persistent bar on every page, or `make kill`; reason required and audited |
+| Approve execution | Approving a ticket executes inline by default (`AUTO_EXECUTE_ON_APPROVE=true`, still re-gated/claimed/lock-checked); set `false` to only mark approved, then run `python -m app.exec.runner --intent-id <id>` |
 
 **Before a testnet run**, snapshot the testnet network's own public mark prices — the
 gate's price band, stop side and freshness for a testnet order read the testnet mark, not

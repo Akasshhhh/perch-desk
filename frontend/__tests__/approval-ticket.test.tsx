@@ -106,6 +106,53 @@ describe("approval ticket", () => {
     await waitFor(() => expect(refresh).toHaveBeenCalled());
   });
 
+  it("shows the inline execution result after approve", async () => {
+    global.fetch = jest.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        approval: { ...approval, status: "approved" },
+        execution: {
+          status: "executed",
+          state: "filled",
+          filled_size: "4.995",
+          avg_price: "100.0",
+          latency_ms: 42,
+          stop_order_id: "44444444-4444-4444-4444-444444444444",
+        },
+      }),
+    })) as unknown as typeof fetch;
+    const user = userEvent.setup();
+    render(<ApprovalTicket intent={intent} verdict={verdict} approval={approval} network="paper" />);
+
+    await user.click(screen.getByRole("button", { name: "Approve" }));
+
+    const status = await screen.findByRole("status");
+    expect(status).toHaveTextContent(/approved — executed: filled/);
+    expect(status).toHaveTextContent(/4\.995 filled/);
+    expect(status).toHaveTextContent(/protective stop resting/);
+    expect(refresh).toHaveBeenCalled();
+  });
+
+  it("surfaces an execution refusal while the approval stays recorded", async () => {
+    global.fetch = jest.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        approval: { ...approval, status: "approved" },
+        execution: { status: "refused", reason: "regate_reject: kill_switch engaged" },
+      }),
+    })) as unknown as typeof fetch;
+    const user = userEvent.setup();
+    render(<ApprovalTicket intent={intent} verdict={verdict} approval={approval} network="paper" />);
+
+    await user.click(screen.getByRole("button", { name: "Approve" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/approved, but execution refused: regate_reject/);
+    expect(refresh).toHaveBeenCalled();
+  });
+
   it("disables decisions once the ticket is no longer pending", () => {
     render(
       <ApprovalTicket

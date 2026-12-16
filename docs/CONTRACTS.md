@@ -428,7 +428,7 @@ Auth: one operator session; all writes require it. Agent/chat tokens cannot call
 | GET | `/api/runs` | list runs (paged) |
 | GET | `/api/runs/{id}` | run + agent outputs + intent + verdict |
 | GET | `/api/runs/{id}/stream` | SSE: `stage`, `agent_delta`, `agent_done`, `intent`, `verdict`, `done`, `error` |
-| POST | `/api/approvals/{intent_id}/decide` | `{action: approve/reject/edit, notional?}` |
+| POST | `/api/approvals/{intent_id}/decide` | `{action: approve/reject/edit, notional?}`; `approve` with `AUTO_EXECUTE_ON_APPROVE=true` also runs the executor and returns `execution` |
 | GET | `/api/desk` | equity, positions, open orders, fills |
 | GET | `/api/history` | runs, decisions, orders, audit, cost, latency percentiles |
 | GET | `/api/audit` | append-only audit trail (paged, read-only) |
@@ -448,6 +448,17 @@ The C4 operator routes (`/api/network`, `/api/mainnet/unlock`, `/api/mainnet/loc
 require an `x-operator-password` header matching `OPERATOR_PASSWORD`. With no
 password configured the surface returns 503; agent/chat/tool paths do not hold
 that header and cannot reach these routes.
+
+`AUTO_EXECUTE_ON_APPROVE` (default `true`, `false` disables) makes an operator
+`approve` decision call `execute_approved` inline. It is not a bypass: the ticket
+is still claimed atomically, the gate is re-run before submit, the kill switch,
+network match and mainnet unlock are enforced, and a pre-submit refusal releases
+the claim and returns `execution: {status: "refused", reason}` while the approval
+stays recorded. The response carries `execution` (`executed | refused | noop |
+deferred | error`, plus `order_id`, `state`, `filled_size`, `avg_price`,
+`latency_ms`, `stop_order_id`, `reason`). `reject` and `edit` never execute; an
+edit still opens a new pending ticket. With the toggle off the ticket is only
+marked `approved` and can be executed with `python -m app.exec.runner --intent-id <id>`.
 
 Chat writes never execute on the chat call itself: they return `confirm_required`, and only `/api/chat/confirm` executes after an explicit UI confirmation.
 
@@ -507,7 +518,7 @@ config/risk.mainnet.yaml   # locked=true, stricter limits, mode=approval
 config/models.yaml         # profile: free|paid, provider adapters, per-role overrides, budget
 ```
 
-Required env (see `.env.example`): `DATABASE_URL`, `VENUE=hyperliquid`, `NETWORK=paper`, `MODEL_PROFILE=free`, `HL_TESTNET_*`, `HL_MAINNET_*`, `FREE_LLM_*`, `PAID_LLM_*`, `ALERT_WEBHOOK_URL`, `APP_SECRET`.
+Required env (see `.env.example`): `DATABASE_URL`, `VENUE=hyperliquid`, `NETWORK=paper`, `MODEL_PROFILE=free`, `HL_TESTNET_*`, `HL_MAINNET_*`, `FREE_LLM_*`, `PAID_LLM_*`, `ALERT_WEBHOOK_URL`, `APP_SECRET`. `AUTO_EXECUTE_ON_APPROVE` defaults to `true`; set `false` to make UI approvals leave the ticket merely approved (CLI executes).
 
 `ALERT_WEBHOOK_URL` is optional: with no URL the alert channel is silent, and a
 failing webhook is logged, never raised (it cannot block a trade). Logs are one

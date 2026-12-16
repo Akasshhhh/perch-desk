@@ -5,8 +5,33 @@
 // re-gates it into a NEW pending ticket — the UI never claims a limit was raised.
 import { useState } from "react";
 import { useRouter } from "next/navigation";
-import type { Approval, GateVerdict, Network, OrderIntent } from "@/lib/contracts";
+import type {
+  Approval,
+  ExecutionResult,
+  GateVerdict,
+  Network,
+  OrderIntent,
+} from "@/lib/contracts";
 import { price, qty, utc } from "@/lib/format";
+
+function executionResult(ex: ExecutionResult): { text: string; error: boolean } {
+  if (ex.status === "executed") {
+    const bits = [ex.state ?? "accepted"];
+    if (ex.filled_size) bits.push(`${ex.filled_size} filled`);
+    if (ex.avg_price) bits.push(`@ ${ex.avg_price}`);
+    if (ex.latency_ms != null) bits.push(`${ex.latency_ms} ms`);
+    if (ex.stop_order_id) bits.push("protective stop resting");
+    return { text: `approved — executed: ${bits.join(" · ")}`, error: false };
+  }
+  if (ex.status === "noop") {
+    return { text: `approved — execution no-op: ${ex.reason ?? "already handled"}`, error: false };
+  }
+  const label = ex.status === "refused" ? "refused" : ex.status;
+  return {
+    text: `approved, but execution ${label}: ${ex.reason ?? "no reason given"}`,
+    error: true,
+  };
+}
 
 function Row({ label, value }: { label: string; value: React.ReactNode }) {
   return (
@@ -56,11 +81,20 @@ export function ApprovalTicket({
         return;
       }
       setEditing(false);
-      setNote(
-        action === "edit"
-          ? "edit submitted — the gate re-ran; a new ticket appears if it passed"
-          : `${action}d`,
-      );
+      const execution = data.execution as ExecutionResult | undefined;
+      if (action === "approve" && execution) {
+        const result = executionResult(execution);
+        if (result.error) setError(result.text);
+        else setNote(result.text);
+      } else {
+        setNote(
+          action === "edit"
+            ? "edit submitted — the gate re-ran; a new ticket appears if it passed"
+            : action === "approve"
+              ? "approved — execution not enabled on this server"
+              : "rejected",
+        );
+      }
       router.refresh();
     } catch (e) {
       setError(e instanceof Error ? e.message : "request failed");

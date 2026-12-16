@@ -42,6 +42,11 @@ class Settings(BaseSettings):
     operator_password: str = ""
     mainnet_unlock_ttl_min: int = 60
 
+    # C5: approving a ticket in the web UI also runs execute_approved immediately
+    # (it still re-gates, claims the ticket, and obeys kill/network/mainnet locks).
+    # Set false to leave the ticket merely approved for CLI execution.
+    auto_execute_on_approve: bool = True
+
     # Free RSS source, no API key. CoinDesk RSS is bot-challenge-blocked for scripts.
     news_rss_url: str = "https://cointelegraph.com/rss"
 

@@ -164,15 +164,43 @@ async def kill_switch(body: KillSwitchBody,
     return await kill.state(pool, network)
 
 
+def _execution_payload(res) -> dict:
+    return {
+        "status": res.status,
+        "order_id": str(res.order_id) if res.order_id else None,
+        "state": res.state,
+        "reason": res.reason,
+        "filled_size": res.filled_size,
+        "avg_price": res.avg_price,
+        "latency_ms": res.latency_ms,
+        "stop_order_id": str(res.stop_order_id) if res.stop_order_id else None,
+    }
+
+
 @app.post("/api/approvals/{intent_id}/decide")
 async def decide_approval(intent_id: UUID, body: ApprovalDecideBody,
                           actor: str = Depends(exec_api.require_operator)) -> dict:
-    """Operator decision on a pending ticket. An edit re-gates: config wins."""
+    """Operator decision on a pending ticket. An edit re-gates: config wins.
+    With AUTO_EXECUTE_ON_APPROVE on, `approve` also runs the executor now (which
+    still re-gates, claims the ticket and honours kill/network/mainnet locks)."""
+    pool = _pool()
     try:
-        return await approvals.decide(_pool(), intent_id, action=body.action,
-                                      notional=body.notional, actor=actor)
+        out = await approvals.decide(pool, intent_id, action=body.action,
+                                     notional=body.notional, actor=actor)
     except approvals.ApprovalError as e:
         raise HTTPException(409, str(e)) from e
+    if body.action != "approve" or not settings.auto_execute_on_approve:
+        return out
+    from app.exec.runner import ExecRefused, execute_approved
+
+    try:
+        out["execution"] = _execution_payload(await execute_approved(pool, intent_id))
+    except ExecRefused as e:
+        out["execution"] = {"status": "refused", "reason": e.reason}
+    except Exception as e:  # noqa: BLE001 — approval landed; report execution failure
+        log.exception("auto-execute after approval failed for intent %s", intent_id)
+        out["execution"] = {"status": "error", "reason": f"{type(e).__name__}: {e}"}
+    return out
 
 
 @app.get("/api/audit")

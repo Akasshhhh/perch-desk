@@ -25,7 +25,8 @@ export async function writeProxy(request: NextRequest, path: string) {
       headers: { "content-type": "application/json", "x-operator-password": password },
       body: body || "{}",
       cache: "no-store",
-      signal: AbortSignal.timeout(30000),
+      // Approve may run the executor inline (live venue submit + stop placement).
+      signal: AbortSignal.timeout(120000),
     });
     const text = await res.text();
     return new NextResponse(text, {

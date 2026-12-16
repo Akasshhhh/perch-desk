@@ -3217,3 +3217,150 @@ async def test_resting_entry_rechecks_stop_each_ingest(pool):
         "SELECT size, price FROM orders WHERE parent_order_id=$1 AND order_role='stop' "
         "AND state <> ALL($2::text[])", res.order_id, sorted(om.TERMINAL))
     assert len(live) == 1 and live[0]["price"] == Decimal("88")
+
+
+# --- C5: approval decision auto-executes (AUTO_EXECUTE_ON_APPROVE toggle) ------
+
+
+async def _api_client(pool):
+    from app import api as api_mod
+
+    api_mod.app.state.pool = pool
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=api_mod.app),
+                             base_url="http://test")
+
+
+async def test_approve_decision_auto_executes_when_toggle_is_on(pool, monkeypatch):
+    monkeypatch.setattr(settings, "operator_password", "secret")
+    monkeypatch.setattr(settings, "network", "paper")
+    monkeypatch.setattr(settings, "auto_execute_on_approve", True)
+    _run_id, intent = await seed_run(pool, notional="500", approved=False)
+
+    async with await _api_client(pool) as c:
+        r = await c.post(f"/api/approvals/{intent.intent_id}/decide",
+                         json={"action": "approve"},
+                         headers={"x-operator-password": "secret"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["approval"]["status"] == "approved"
+    ex = body["execution"]
+    assert ex["status"] == "executed" and ex["state"] == "filled"
+    assert ex["stop_order_id"]
+    assert Decimal(ex["filled_size"]) == Decimal("4.99500")
+    order = await pool.fetchrow(
+        "SELECT state, filled_size, gate_verdict_id FROM orders "
+        "WHERE intent_id=$1 AND order_role='entry'", intent.intent_id)
+    assert order["state"] == "filled"
+    assert Decimal(order["filled_size"]) == Decimal("4.99500")
+    assert await pool.fetchval(
+        "SELECT state FROM orders WHERE id=$1", UUID(ex["stop_order_id"])) == "acknowledged"
+
+
+async def test_approve_decision_does_not_execute_when_toggle_is_off(pool, monkeypatch):
+    monkeypatch.setattr(settings, "operator_password", "secret")
+    monkeypatch.setattr(settings, "network", "paper")
+    monkeypatch.setattr(settings, "auto_execute_on_approve", False)
+    _run_id, intent = await seed_run(pool, notional="500", approved=False)
+
+    async with await _api_client(pool) as c:
+        r = await c.post(f"/api/approvals/{intent.intent_id}/decide",
+                         json={"action": "approve"},
+                         headers={"x-operator-password": "secret"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["approval"]["status"] == "approved"
+    assert "execution" not in body
+    assert await pool.fetchval("SELECT count(*) FROM orders") == 0
+    ticket = await pool.fetchrow(
+        "SELECT status, claimed_at FROM approvals WHERE intent_id=$1", intent.intent_id)
+    assert ticket["status"] == "approved" and ticket["claimed_at"] is None
+
+
+async def test_approve_auto_execute_is_refused_by_kill_switch_and_releases_claim(
+        pool, monkeypatch):
+    monkeypatch.setattr(settings, "operator_password", "secret")
+    monkeypatch.setattr(settings, "network", "paper")
+    monkeypatch.setattr(settings, "auto_execute_on_approve", True)
+    _run_id, intent = await seed_run(pool, notional="500", approved=False)
+    await kill.engage(pool, "paper", actor="operator", reason="halt")
+
+    async with await _api_client(pool) as c:
+        r = await c.post(f"/api/approvals/{intent.intent_id}/decide",
+                         json={"action": "approve"},
+                         headers={"x-operator-password": "secret"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["approval"]["status"] == "approved"
+    assert body["execution"]["status"] == "refused"
+    assert "kill_switch" in body["execution"]["reason"]
+    assert await pool.fetchval("SELECT count(*) FROM orders") == 0
+    ticket = await pool.fetchrow(
+        "SELECT status, claimed_at FROM approvals WHERE intent_id=$1", intent.intent_id)
+    assert ticket["status"] == "approved" and ticket["claimed_at"] is None
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_log WHERE action='approval_claim_released'") == 1
+
+
+async def test_approve_auto_execute_refuses_network_mismatch(pool, monkeypatch):
+    monkeypatch.setattr(settings, "operator_password", "secret")
+    monkeypatch.setattr(settings, "auto_execute_on_approve", True)
+    _run_id, intent = await seed_run(pool, notional="500", approved=False, network="paper")
+    monkeypatch.setattr(settings, "network", "testnet")
+
+    async with await _api_client(pool) as c:
+        r = await c.post(f"/api/approvals/{intent.intent_id}/decide",
+                         json={"action": "approve"},
+                         headers={"x-operator-password": "secret"})
+    assert r.status_code == 200, r.text
+    ex = r.json()["execution"]
+    assert ex["status"] == "refused" and "network mismatch" in ex["reason"]
+    assert await pool.fetchval("SELECT count(*) FROM orders") == 0
+    assert await pool.fetchval(
+        "SELECT claimed_at FROM approvals WHERE intent_id=$1", intent.intent_id) is None
+
+
+async def test_approve_auto_execute_refused_while_mainnet_is_locked(pool, monkeypatch):
+    monkeypatch.setattr(settings, "operator_password", "secret")
+    monkeypatch.setattr(settings, "network", "mainnet")
+    monkeypatch.setattr(settings, "auto_execute_on_approve", True)
+    at = await seed_market(pool)
+    run_id = await insert_run(pool, as_of=at, symbol="BTC", network="mainnet",
+                              model_profile="test")
+    intent = mk_intent(run_id=run_id, as_of=at, notional_usd=Decimal("100"))
+    await insert_agent_output(pool, run_id, role="trader", stage="intent", model="test",
+                              content=intent.model_dump(), usage=Usage())
+    await insert_decision(pool, run_id, intent_id=intent.intent_id, approved=True,
+                          action="approve", final_notional=Decimal("100"), reasons=["x"])
+    await pool.execute("INSERT INTO approvals (intent_id, run_id, status) "
+                       "VALUES ($1,$2,'pending')", intent.intent_id, run_id)
+
+    async with await _api_client(pool) as c:
+        r = await c.post(f"/api/approvals/{intent.intent_id}/decide",
+                         json={"action": "approve"},
+                         headers={"x-operator-password": "secret"})
+    assert r.status_code == 200, r.text
+    ex = r.json()["execution"]
+    assert ex["status"] == "refused" and "network_locked" in ex["reason"]
+    assert await pool.fetchval("SELECT count(*) FROM orders") == 0
+    assert await pool.fetchval(
+        "SELECT claimed_at FROM approvals WHERE intent_id=$1", intent.intent_id) is None
+
+
+async def test_reject_and_edit_never_auto_execute(pool, monkeypatch):
+    monkeypatch.setattr(settings, "operator_password", "secret")
+    monkeypatch.setattr(settings, "network", "paper")
+    monkeypatch.setattr(settings, "auto_execute_on_approve", True)
+    _run1, rejected = await seed_run(pool, notional="500", approved=False)
+    _run2, edited = await seed_run(pool, notional="500", approved=False)
+
+    async with await _api_client(pool) as c:
+        r1 = await c.post(f"/api/approvals/{rejected.intent_id}/decide",
+                          json={"action": "reject"},
+                          headers={"x-operator-password": "secret"})
+        r2 = await c.post(f"/api/approvals/{edited.intent_id}/decide",
+                          json={"action": "edit", "notional": "300"},
+                          headers={"x-operator-password": "secret"})
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert "execution" not in r1.json() and "execution" not in r2.json()
+    assert r2.json()["new_ticket"] is True
+    assert await pool.fetchval("SELECT count(*) FROM orders") == 0

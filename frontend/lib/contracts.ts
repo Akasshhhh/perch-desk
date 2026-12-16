@@ -102,6 +102,17 @@ export interface Approval {
   network?: Network;
 }
 
+export interface ExecutionResult {
+  status: "executed" | "refused" | "noop" | "deferred" | "error";
+  order_id?: string | null;
+  state?: string | null;
+  reason?: string | null;
+  filled_size?: string | null;
+  avg_price?: string | null;
+  latency_ms?: number | null;
+  stop_order_id?: string | null;
+}
+
 export interface RunDetail {
   run: Run;
   agent_outputs: AgentOutput[];
