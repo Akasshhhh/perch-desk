@@ -158,7 +158,7 @@ async def list_positions(request: Request) -> dict:
     rows = await _pool(request).fetch(
         """SELECT network, symbol, size, entry_price, mark_price, liquidation_price,
                   unrealized_pnl, funding_paid, updated_at
-             FROM positions WHERE network=$1 ORDER BY symbol""", settings.network)
+             FROM positions WHERE network=$1 AND size <> 0 ORDER BY symbol""", settings.network)
     return {"network": settings.network, "positions": [_jsonable(r) for r in rows]}
 
 

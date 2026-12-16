@@ -264,3 +264,18 @@ async def test_api_kill_engage_cancels_a_paper_order(pool, monkeypatch):
     assert body["engaged"] is True and "0xkillme" in body["cancel_pass"]["cancelled"]
     assert await pool.fetchval("SELECT state FROM orders WHERE cloid='0xkillme'") == \
         "cancelled"
+
+
+async def test_desk_and_positions_omit_flat_zero_size_rows(pool, monkeypatch):
+    """A closed/flat row (size 0) is not an open position; the desk shows flat."""
+    monkeypatch.setattr(settings, "operator_password", "secret")
+    monkeypatch.setattr(settings, "network", "paper")
+    await pool.execute(
+        """INSERT INTO positions (network, symbol, size, entry_price, mark_price)
+           VALUES ('paper','BTC',0,NULL,NULL), ('paper','ETH',2,100,110)""")
+    async with await _client(pool) as c:
+        desk = (await c.get("/api/desk")).json()
+        pos = (await c.get("/api/positions")).json()
+    assert [p["symbol"] for p in desk["positions"]] == ["ETH"]
+    rows = pos["positions"] if isinstance(pos, dict) else pos
+    assert [p["symbol"] for p in rows] == ["ETH"]

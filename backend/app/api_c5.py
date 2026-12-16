@@ -284,7 +284,7 @@ async def desk(request: Request) -> dict:
     positions = await pool.fetch(
         """SELECT network, symbol, size, entry_price, mark_price, liquidation_price,
                   unrealized_pnl, funding_paid, updated_at
-             FROM positions WHERE network=$1 ORDER BY symbol""", network)
+             FROM positions WHERE network=$1 AND size <> 0 ORDER BY symbol""", network)
     orders = await pool.fetch(
         """SELECT id, run_id, symbol, side, order_type, size, price, stop_price,
                   reduce_only, state, order_role, cloid, venue_oid, filled_size,
