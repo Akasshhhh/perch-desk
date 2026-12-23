@@ -319,7 +319,7 @@ take's orders, positions and fills matched the venue.
 | Repo started empty, real commit history | ✅ 180+ commits, conventional prefixes, no squashes |
 | `README.md` setup <10 min, `.env.example`, model/network switching, paper/tests/evals | ✅ this file |
 | `DECISIONS.md` (architecture, departures, trade-offs, chop score, cuts, mainnet checklist) | ✅ [DECISIONS.md](DECISIONS.md) |
-| Demo video 5–8 min | ✅ [docs/demo.mp4](docs/demo.mp4) — 5:25, synthetic narration + burned-in captions |
+| Demo video 5–8 min | ✅ [docs/demo.mp4](docs/demo.mp4) — 5:25, neural narration + clean burned-in sentence captions |
 | Results: eval pass rate, run latency, cost/run, order p50/p95, total spend | ✅ [docs/RESULTS.md](docs/RESULTS.md) |
 | Testnet evidence: public address + order ids | ✅ public master address + take ids above |
 | Stretch goals | none — deliberately zero until the six core areas were done |
@@ -378,9 +378,11 @@ without an independent security review, key management, and the roadmap above.
 **[Play the 5:25 demo → docs/demo.mp4](docs/demo.mp4)**
 
 Recorded on **2026-12-16** from the real app on testnet (1280×720, Playwright Chromium
-capture), with synthetic narration (OpenRouter `openai/gpt-audio-mini`) and burned-in
-captions. No mainnet order was placed; the browser only drives the app, which signs
-server-side with the agent key.
+capture). Narration and captions were re-recorded on **2026-12-23**: a tighter 40-cue
+script timed to the capture, the `en-US-BrianNeural` neural voice (Edge TTS; the local
+OpenRouter key expired, so the documented fallback was used), loudness-normalized audio
+(−16 LUFS), and clean full-sentence lower-third captions. No mainnet order was placed; the
+browser only drives the app, which signs server-side with the agent key.
 
 | Time | Beat |
 | --- | --- |
