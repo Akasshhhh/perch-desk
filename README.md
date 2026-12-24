@@ -319,7 +319,7 @@ take's orders, positions and fills matched the venue.
 | Repo started empty, real commit history | ✅ 180+ commits, conventional prefixes, no squashes |
 | `README.md` setup <10 min, `.env.example`, model/network switching, paper/tests/evals | ✅ this file |
 | `DECISIONS.md` (architecture, departures, trade-offs, chop score, cuts, mainnet checklist) | ✅ [DECISIONS.md](DECISIONS.md) |
-| Demo video 5–8 min | ✅ [docs/demo.mp4](docs/demo.mp4) — 5:25, neural narration + clean burned-in sentence captions |
+| Demo video 5–8 min | ✅ [docs/demo.mp4](docs/demo.mp4) — 5:12, ElevenLabs narration, no captions |
 | Results: eval pass rate, run latency, cost/run, order p50/p95, total spend | ✅ [docs/RESULTS.md](docs/RESULTS.md) |
 | Testnet evidence: public address + order ids | ✅ public master address + take ids above |
 | Stretch goals | none — deliberately zero until the six core areas were done |
@@ -375,29 +375,29 @@ without an independent security review, key management, and the roadmap above.
 
 ## Demo video
 
-**[Play the 5:25 demo → docs/demo.mp4](docs/demo.mp4)**
+**[Play the 5:12 demo → docs/demo.mp4](docs/demo.mp4)**
 
-Recorded on **2026-12-16** from the real app on testnet (1280×720, Playwright Chromium
-capture). Narration and captions were re-recorded on **2026-12-23**: a tighter 40-cue
-script timed to the capture, the `en-US-BrianNeural` neural voice (Edge TTS; the local
-OpenRouter key expired, so the documented fallback was used), loudness-normalized audio
-(−16 LUFS), and clean full-sentence lower-third captions. No mainnet order was placed; the
-browser only drives the app, which signs server-side with the agent key.
+A standalone walkthrough that explains the problem, the architecture, and the safety
+boundaries without needing the repo. Recorded on **2026-12-24** from the live app on the
+paper simulator (the gate-checks beat opens a real paid testnet run from 2026-12-16; real
+testnet order ids are in [Testnet evidence](#testnet-evidence)). Narration is
+**ElevenLabs `eleven-v4-turbo`, voice `brian`** via OpenRouter, loudness-normalized
+(−16 LUFS). There are **no captions** — voice only. No mainnet order was placed; the
+browser only drives the app, which signs server-side with an agent wallet.
 
 | Time | Beat |
 | --- | --- |
-| 0:00 | Title: agents argue, code decides — 13-check deterministic gate, approval, venue, reconcile |
-| 0:22 | Operator login + persistent bar: testnet, paid profile, kill switch armed, mainnet locked |
-| 0:45 | Edit a passed ETH ticket to `999999`: gate re-runs, `order_notional`/caps FAIL, no new ticket |
-| 1:10 | Approve a paid BTC run: auto-execute **fills** on testnet + places the venue-resident reduce-only stop |
-| 1:38 | Desk: short position, resting stop, venue fill id, fresh 15-channel data health |
-| 1:56 | Kill switch engages → venue cancel pass cancels the stop; re-arm |
-| 2:18 | Copilot read with tool/source chips; cut confirm card; typed “yes” does nothing; Confirm opens a pending ticket |
-| 2:53 | Approve cut ticket → real testnet 50% reduce-only fill; Confirm close-all → remainder filled; account flat |
-| 3:36 | `docker compose restart api` + three-ledger reconcile overlay (orders, positions, fills) |
-| 4:04 | History + measured results: 25/25 evals free and paid; controlled latency p50 7.8 s / p95 9.2 s |
-| 4:35 | Mainnet lock holds: switching to mainnet refused with no operator unlock window |
-| 5:00 | Close: research software, testnet/paper only, bugs logged with regression tests |
+| 0:00 | Title & purpose: LLMs research and propose; deterministic code enforces limits, approvals, and orders |
+| 0:25 | Operator login + persistent bar: paper simulator, paid profile, kill switch armed, mainnet locked |
+| 0:52 | Live paid run streaming: analysts → bull/bear debate → judge → trader → risk reviewers → PM, with model/token/cost per stage |
+| 2:00 | Real testnet run: 13-check gate table (observed vs limit), typed intent, approval ticket |
+| 2:27 | Architecture: how an idea becomes a trade — gate, approval, executor, venue, three-ledger reconcile, audit |
+| 2:53 | Desk + copilot read: closed tools, grounded answer, source chips |
+| 3:18 | Cut confirm card: typed “yes” is just text; Confirm opens a normal approval ticket |
+| 3:39 | Approve → reduce-only fill; second confirm card closes ETH; flat position and recorded fills |
+| 4:12 | Kill switch: engage blocks orders + cancel pass, then operator re-arm |
+| 4:27 | History: runs, decisions, orders, fills, spend, latency, append-only audit |
+| 4:40 | Mainnet lock: switch refused without an operator unlock window |
+| 4:53 | Close: standalone summary, 25/25 evals, 13 checks, paper/testnet only |
 
-The take used `NETWORK=testnet`, `MODEL_PROFILE=paid`, `AUTO_EXECUTE_ON_APPROVE=true`;
-the recording script lives outside the repo (local scratch only).
+The recording script and cue sheet live outside the repo (local scratch only).
