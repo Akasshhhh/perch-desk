@@ -5,7 +5,7 @@
 
 ## Current Focus
 
-**Submission complete** (302 backend / 40 frontend tests; CI green on `72e41e2`). `master` + `v0.1.1` pushed. **2026-12-24:** standalone demo video re-recorded on the paper simulator with **ElevenLabs `eleven-v4-turbo` / `brian`** (updated OpenRouter key), **no captions**, a tighter recruiter-friendly script, title/architecture/close cards, and a live paid paper run + chat confirm-card/approval/close + kill + history + mainnet-lock beats. `docs/demo.mp4` is 5:12, 1280×720 H.264/AAC. Next: optional re-record if live testnet identity is re-authorized (agent signer revoked for master this week), or per-number citations / live alert channel.
+**Submission complete** (302 backend / 40 frontend tests; CI green on `72e41e2`). `master` + `v0.1.1` pushed. **2026-12-24:** demo video rewritten/re-cut to **4:27** (hard limit ≤5 min) with **ElevenLabs `eleven-v4` voice `eric`** via OpenRouter, **no captions**, loudness-normalized −16 LUFS, trimmed idle streaming/static holds, and a clearer standalone script. `docs/demo.mp4` 1280×720 H.264/AAC stereo; README keeps only the demo link/summary; narration cue files are local-only and gitignored. **All changes local and uncommitted pending approval; nothing pushed.** Next: review/approve, then commit and push.
 
 ## Next Command
 
@@ -183,7 +183,8 @@ open docs/demo.mp4
 58. Resolved 2026-12-24: old pre-equity-fix/caption footage replaced by the new 5:12 standalone recording (post-fix code, no captions, paper interactive beats).
 59. Local recording setup (`docker-compose.override.yml`: Docker DNS upstreams + `desk_demo` DB, plus `docker cp` overlay because Docker builds hung) is untracked/removed before commits; recording scripts/cue sheet live in temp scratch only.
 60. Old reconcile mismatch note applies only to the replaced 2026-12-16 footage; the new video explains three-ledger reconciliation on the architecture card.
-61. OpenRouter key updated 2026-12-24 and verified with `elevenlabs/eleven-v4-turbo` voice `brian`; Edge TTS fallback no longer used. Hyperliquid testnet agent signer `0x5632…39d2` currently returns `user` role instead of `agent` for master `0xf5FD…77A9` (account flat 398.05 USDC, 0 open orders); new live interactions run on the paper simulator until the operator re-approves the agent.
+61. OpenRouter key updated 2026-12-24 and verified with `elevenlabs/eleven-v4` voice `eric` (auditioned chris/eric/liam/will/callum/george/daniel); Edge TTS fallback no longer used. Hyperliquid testnet agent signer `0x5632…39d2` currently returns `user` role instead of `agent` for master `0xf5FD…77A9` (account flat 398.05 USDC, 0 open orders); new live interactions run on the paper simulator until the operator re-approves the agent.
+62. 2026-12-24 final demo work is **uncommitted**: modified `docs/demo.mp4`, `README.md`, `STATE.md`, `.gitignore`; narration cue files removed from docs and added to `.gitignore` (local scratch copy remains in temp). Previous 5:12 video backed up at `/private/var/folders/qh/jwphwtnx1rn1ydjh_d8rpj2w0000gr/T/opencode/perch-video/backup/demo-before-2026-12-24.mp4` (also recoverable from git HEAD). No code changes.
 
 ## Decisions This Session
 

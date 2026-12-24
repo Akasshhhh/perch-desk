@@ -319,7 +319,7 @@ take's orders, positions and fills matched the venue.
 | Repo started empty, real commit history | ✅ 180+ commits, conventional prefixes, no squashes |
 | `README.md` setup <10 min, `.env.example`, model/network switching, paper/tests/evals | ✅ this file |
 | `DECISIONS.md` (architecture, departures, trade-offs, chop score, cuts, mainnet checklist) | ✅ [DECISIONS.md](DECISIONS.md) |
-| Demo video 5–8 min | ✅ [docs/demo.mp4](docs/demo.mp4) — 5:12, ElevenLabs narration, no captions |
+| Demo video | ✅ [docs/demo.mp4](docs/demo.mp4) — 4:27 |
 | Results: eval pass rate, run latency, cost/run, order p50/p95, total spend | ✅ [docs/RESULTS.md](docs/RESULTS.md) |
 | Testnet evidence: public address + order ids | ✅ public master address + take ids above |
 | Stretch goals | none — deliberately zero until the six core areas were done |
@@ -375,29 +375,9 @@ without an independent security review, key management, and the roadmap above.
 
 ## Demo video
 
-**[Play the 5:12 demo → docs/demo.mp4](docs/demo.mp4)**
+**[Play the 4:27 demo → docs/demo.mp4](docs/demo.mp4)**
 
-A standalone walkthrough that explains the problem, the architecture, and the safety
-boundaries without needing the repo. Recorded on **2026-12-24** from the live app on the
-paper simulator (the gate-checks beat opens a real paid testnet run from 2026-12-16; real
-testnet order ids are in [Testnet evidence](#testnet-evidence)). Narration is
-**ElevenLabs `eleven-v4-turbo`, voice `brian`** via OpenRouter, loudness-normalized
-(−16 LUFS). There are **no captions** — voice only. No mainnet order was placed; the
+A standalone walkthrough of Perch on the paper simulator: multi-agent analysis, the
+deterministic risk gate, operator approval and auto-execution, copilot confirm cards,
+the kill switch, audit history, and the mainnet lock. No mainnet order was placed; the
 browser only drives the app, which signs server-side with an agent wallet.
-
-| Time | Beat |
-| --- | --- |
-| 0:00 | Title & purpose: LLMs research and propose; deterministic code enforces limits, approvals, and orders |
-| 0:25 | Operator login + persistent bar: paper simulator, paid profile, kill switch armed, mainnet locked |
-| 0:52 | Live paid run streaming: analysts → bull/bear debate → judge → trader → risk reviewers → PM, with model/token/cost per stage |
-| 2:00 | Real testnet run: 13-check gate table (observed vs limit), typed intent, approval ticket |
-| 2:27 | Architecture: how an idea becomes a trade — gate, approval, executor, venue, three-ledger reconcile, audit |
-| 2:53 | Desk + copilot read: closed tools, grounded answer, source chips |
-| 3:18 | Cut confirm card: typed “yes” is just text; Confirm opens a normal approval ticket |
-| 3:39 | Approve → reduce-only fill; second confirm card closes ETH; flat position and recorded fills |
-| 4:12 | Kill switch: engage blocks orders + cancel pass, then operator re-arm |
-| 4:27 | History: runs, decisions, orders, fills, spend, latency, append-only audit |
-| 4:40 | Mainnet lock: switch refused without an operator unlock window |
-| 4:53 | Close: standalone summary, 25/25 evals, 13 checks, paper/testnet only |
-
-The recording script and cue sheet live outside the repo (local scratch only).

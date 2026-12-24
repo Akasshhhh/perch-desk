@@ -27,6 +27,10 @@ spec.txt
 *.db
 pgdata/
 
+# --- local demo narration artifacts ---
+docs/DEMO-NARRATION.md
+docs/demo-narration.json
+
 # macOS
 .DS_Store
 
