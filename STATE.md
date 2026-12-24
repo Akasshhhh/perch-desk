@@ -5,7 +5,7 @@
 
 ## Current Focus
 
-**Submission complete** (302 backend / 40 frontend tests; CI green on `72e41e2`). `master` + `v0.1.1` pushed. **2026-12-24:** demo video rewritten/re-cut to **4:27** (hard limit ≤5 min) with **ElevenLabs `eleven-v4` voice `eric`** via OpenRouter, **no captions**, loudness-normalized −16 LUFS, trimmed idle streaming/static holds, and a clearer standalone script. `docs/demo.mp4` 1280×720 H.264/AAC stereo; README keeps only the demo link/summary; narration cue files are local-only and gitignored. **All changes local and uncommitted pending approval; nothing pushed.** Next: review/approve, then commit and push.
+**Submission complete** (302 backend / 40 frontend tests; CI green on `72e41e2`). `master` + `v0.1.1` pushed. **2026-12-24:** demo video rewritten/re-cut to **4:27** (hard limit ≤5 min) with **ElevenLabs `eleven-v4` voice `eric`** via OpenRouter, **no captions**, loudness-normalized −16 LUFS, trimmed idle streaming/static holds, and a clearer standalone script. `docs/demo.mp4` 1280×720 H.264/AAC stereo, compressed to 8.9 MB; GitHub blob view still refuses MP4 previews, so README embeds the GitHub user-attachment player URL (`https://github.com/user-attachments/assets/63f56214-af53-4dfb-adb0-516c3e4ffea3`). Narration cue files are local-only and gitignored. Next: review/approve or per-number citations / live alert channel.
 
 ## Next Command
 

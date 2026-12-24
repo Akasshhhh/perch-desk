@@ -375,7 +375,7 @@ without an independent security review, key management, and the roadmap above.
 
 ## Demo video
 
-**[Play the 4:27 demo → docs/demo.mp4](docs/demo.mp4)**
+https://github.com/user-attachments/assets/63f56214-af53-4dfb-adb0-516c3e4ffea3
 
 A standalone walkthrough of Perch on the paper simulator: multi-agent analysis, the
 deterministic risk gate, operator approval and auto-execution, copilot confirm cards,
